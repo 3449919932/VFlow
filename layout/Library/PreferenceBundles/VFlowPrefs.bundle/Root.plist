@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PreferenceSpecifiers</key>
+	<array>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>Title</key>
+			<string>界面元素</string>
+			<key>FooterText</key>
+			<string>双列后台始终启用。以下开关改完立即生效，无需重启。</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSSwitchCell</string>
+			<key>Key</key>
+			<string>showMemory</string>
+			<key>Default</key>
+			<true/>
+			<key>Label</key>
+			<string>显示右上角内存文字</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSSwitchCell</string>
+			<key>Key</key>
+			<string>showClear</string>
+			<key>Default</key>
+			<true/>
+			<key>Label</key>
+			<string>显示底部 ✕ 清空按钮</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>Title</key>
+			<string>调试</string>
+			<key>FooterText</key>
+			<string>日志文件：/var/mobile/Library/Logs/VFlow.log。后台界面里点右上角内存文字可以打开/关闭屏幕日志面板；内存文字关闭时面板也不显示。</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSSwitchCell</string>
+			<key>Key</key>
+			<string>debugLogPanel</string>
+			<key>Default</key>
+			<true/>
+			<key>Label</key>
+			<string>显示屏幕日志面板</string>
+		</dict>
+	</array>
+	<key>StringsTable</key>
+	<string>Root</string>
+</dict>
+</plist>
