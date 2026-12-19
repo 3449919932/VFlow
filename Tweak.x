@@ -1457,16 +1457,16 @@ static BOOL VFPlayHomeZoomOutDismiss(id coord, VFExitTrigger trigger, id layout,
     // teardown underneath the frozen frame (non-animated) right now
     VFReplayTeardown(coord, trigger, layout, floating);
 
-    // app->home style: zoom out toward the centre and fade to nothing
-    [UIView animateWithDuration:0.34 delay:0.0
-                        options:(UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState)
+    // 4.16.0: app->home style: extend outward (scale up) and fade softly, fast
+    [UIView animateWithDuration:0.24 delay:0.0
+                        options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState)
                      animations:^{
-        sheet.transform = CGAffineTransformMakeScale(0.42, 0.42);
+        sheet.transform = CGAffineTransformMakeScale(1.16, 1.16);
         sheet.alpha = 0.0;
     } completion:^(BOOL finished) {
         if (token == gVFExitToken) VFFinishExitOverlay();
     }];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (token == gVFExitToken) VFFinishExitOverlay();
     });
     return YES;
