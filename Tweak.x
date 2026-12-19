@@ -2473,9 +2473,10 @@ static void VFEnsureTapRecognizers(UIView *host) {
             NSInteger curIdx = VFCurrentAppLayoutIndex();
             id curLayout = nil;
             if (curIdx >= 0) {
+                id selfId = (id)self;
                 SEL rsel = NSSelectorFromString(@"recentAppLayouts");
-                if ([self respondsToSelector:rsel]) {
-                    id arr = ((id (*)(id, SEL))objc_msgSend)(self, rsel);
+                if ([selfId respondsToSelector:rsel]) {
+                    id arr = ((id (*)(id, SEL))objc_msgSend)(selfId, rsel);
                     if ([arr isKindOfClass:[NSArray class]] && (NSUInteger)curIdx < [arr count])
                         curLayout = arr[(NSUInteger)curIdx];
                 }
