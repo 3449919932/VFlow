@@ -1,5 +1,5 @@
 //
-//  VFlow 4.14.0 — 双排后台 (2-column grid app switcher for iPhone)
+//  VFlow 4.15.0 — 双排后台 (2-column grid app switcher for iPhone)
 //  iOS 16.1 / iPhone SE 3 (375x667) / Dopamine rootHide + Rootless
 //
 //  Layout: SpringBoard's own iPad-style grid switcher (switcherStyle 2, Pad idiom)
@@ -761,6 +761,103 @@ static void VFOpenCardAtIndex(NSInteger idx) {
     if (gVFPendingOpenIndex == idx) gVFPendingOpenIndex = -1;
 }
 
+// ---- 4.15.0: contextual dismiss (opened from an app -> zoom its card to the app;
+//      opened from Home -> shrink/fade away like app->home) ------------------------
+
+// Bundle id of the app currently sitting behind the switcher, or nil when the
+// switcher was opened from the Home screen / SpringBoard itself.
+static NSString *VFCurrentAppBundleID(void) {
+    @try {
+        Class sbCls = NSClassFromString(@"SpringBoard");
+        id sbApp = sbCls ? ((id (*)(id, SEL))objc_msgSend)(sbCls, NSSelectorFromString(@"sharedApplication")) : nil;
+        if (!sbApp) sbApp = [UIApplication sharedApplication];
+        SEL fm = NSSelectorFromString(@"_accessibilityFrontMostApplication");
+        if (sbApp && [sbApp respondsToSelector:fm]) {
+            id front = ((id (*)(id, SEL))objc_msgSend)(sbApp, fm);
+            if (front && front != sbApp) {
+                NSString *bid = nil;
+                @try {
+                    if ([front respondsToSelector:@selector(bundleIdentifier)])
+                        bid = ((id (*)(id, SEL))objc_msgSend)(front, @selector(bundleIdentifier));
+                } @catch (NSException *e) {}
+                if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
+                    @try { id v = [front valueForKey:@"bundleIdentifier"]; if ([v isKindOfClass:[NSString class]]) bid = v; } @catch (NSException *e) {}
+                }
+                if ([bid isKindOfClass:[NSString class]] && bid.length > 0 &&
+                    ![bid isEqualToString:@"com.apple.springboard"])
+                    return bid;
+            }
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+static NSString *VFDisplayItemBundleID(id it) {
+    if (!it) return nil;
+    for (NSString *key in @[@"bundleIdentifier", @"_bundleIdentifier"]) {
+        SEL sel = NSSelectorFromString(key);
+        @try {
+            if ([it respondsToSelector:sel]) {
+                id v = ((id (*)(id, SEL))objc_msgSend)(it, sel);
+                if ([v isKindOfClass:[NSString class]] && [v length]) return v;
+            }
+        } @catch (NSException *e) {}
+    }
+    @try { id v = [it valueForKey:@"bundleIdentifier"]; if ([v isKindOfClass:[NSString class]] && [v length]) return v; } @catch (NSException *e) {}
+    return nil;
+}
+
+static NSString *VFLayoutBundleID(id layout) {
+    if (!layout) return nil;
+    NSString *bid = VFDisplayItemBundleID(layout);
+    if (bid) return bid;
+    NSArray *items = nil;
+    @try {
+        SEL as = NSSelectorFromString(@"allItems");
+        if ([layout respondsToSelector:as]) {
+            id a = ((id (*)(id, SEL))objc_msgSend)(layout, as);
+            if ([a isKindOfClass:[NSArray class]]) items = a;
+        }
+    } @catch (NSException *e) {}
+    if (!items) {
+        @try {
+            SEL cs = NSSelectorFromString(@"centerItem");
+            if ([layout respondsToSelector:cs]) {
+                id c = ((id (*)(id, SEL))objc_msgSend)(layout, cs);
+                if (c) items = @[c];
+            }
+        } @catch (NSException *e) {}
+    }
+    for (id it in items) {
+        NSString *b = VFDisplayItemBundleID(it);
+        if (b) return b;
+    }
+    return nil;
+}
+
+// Index of the current (frontmost) app's card in recentAppLayouts, or -1 when
+// the switcher is over Home (or the app cannot be matched).
+static NSInteger VFCurrentAppLayoutIndex(void) {
+    NSString *bid = VFCurrentAppBundleID();
+    if (!bid) return -1;
+    id coord = VFCoordinator();
+    if (!coord) return -1;
+    NSArray *layouts = nil;
+    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
+    if ([coord respondsToSelector:rsel]) {
+        id l = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
+        if ([l isKindOfClass:[NSArray class]]) layouts = l;
+    }
+    if (![layouts isKindOfClass:[NSArray class]] || layouts.count == 0) return -1;
+    for (NSUInteger i = 0; i < layouts.count; i++) {
+        NSString *lb = VFLayoutBundleID(layouts[i]);
+        if (lb && [lb isEqualToString:bid]) return (NSInteger)i;
+    }
+    // bundle-id lookup failed somewhere: when opened inside an app the current
+    // app is the most recent card.
+    return 0;
+}
+
 // Delete the card at idx through SpringBoard's own coordinator API (native removal
 // animation + native relayout of the remaining cards).
 static void VFKillCardAtIndex(NSInteger idx) {
@@ -1114,7 +1211,7 @@ static void VFKillCardAtIndex(NSInteger idx) {
 
 #pragma mark - Unified exit engine
 //
-//  VFlow 4.14.0 — native card->app zoom + fast transaction settle (fix quick re-open bounce-back)
+//  VFlow 4.15.0 — native card->app zoom + fast transaction settle (fix quick re-open bounce-back)
 //
 //  SpringBoard's own animated switcher transitions sample the layout modifier's card
 //  frames (wrong for our 2-column grid -> stranded cards / flash), so VFlow always
@@ -1321,6 +1418,58 @@ static void VFReplayTeardown(id coord, VFExitTrigger trigger, id layout, BOOL fl
         
     }
     gVFReplaying = NO;
+}
+
+// 4.15.0: opened from Home / other -> freeze the switcher, tear it down instantly
+// underneath, then play an app->home style zoom-out (shrink to the centre and fade
+// until completely gone) on the frozen frame.
+static BOOL VFPlayHomeZoomOutDismiss(id coord, VFExitTrigger trigger, id layout, BOOL floating) {
+    if (!coord || gVFExiting) return NO;
+    UIView *host = gVFHostView;
+    UIWindow *swin = host.window;
+    if (!swin || swin.hidden || swin.alpha < 0.05) return NO;
+    VFCancelPanOverlay();
+    CGFloat snapScale = swin.screen ? swin.screen.scale : [UIScreen mainScreen].scale;
+    if (snapScale < 1.0) snapScale = 1.0;
+    UIImage *snap = VFCaptureWindowImage(swin);
+    if (!snap || !snap.CGImage) return NO;
+    UIView *root = nil;
+    UIWindow *ovw = VFExitOverlayShell(swin, &root);
+    if (!ovw || !root) return NO;
+
+    gVFExitToken += 1;
+    NSUInteger token = gVFExitToken;
+    VFStopExitPoll();
+    if (gVFExitAnimator) { [gVFExitAnimator stopAnimation:YES]; gVFExitAnimator = nil; }
+
+    UIView *sheet = [[UIView alloc] initWithFrame:root.bounds];
+    sheet.backgroundColor = [UIColor clearColor];
+    sheet.userInteractionEnabled = NO;
+    [root addSubview:sheet];
+    UIImageView *shot = VFExitImageView(snap, sheet.bounds);
+    shot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [sheet addSubview:shot];
+    gVFExitWindow = ovw;
+    gVFExitSheet = sheet;
+    gVFExiting = YES;
+    ovw.hidden = NO;
+
+    // teardown underneath the frozen frame (non-animated) right now
+    VFReplayTeardown(coord, trigger, layout, floating);
+
+    // app->home style: zoom out toward the centre and fade to nothing
+    [UIView animateWithDuration:0.34 delay:0.0
+                        options:(UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState)
+                     animations:^{
+        sheet.transform = CGAffineTransformMakeScale(0.42, 0.42);
+        sheet.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        if (token == gVFExitToken) VFFinishExitOverlay();
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (token == gVFExitToken) VFFinishExitOverlay();
+    });
+    return YES;
 }
 
 static __attribute__((unused)) BOOL VFStartExit(VFExitTrigger trigger, id layout, BOOL floating, BOOL zoomCard) {
@@ -2316,6 +2465,33 @@ static void VFEnsureTapRecognizers(UIView *host) {
     if (gEnabled && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
         BOOL fromCardTap = (gVFPendingOpenIndex >= 0 &&
                             (CFAbsoluteTimeGetCurrent() - gVFPendingOpenStamp) < 1.2);
+
+        // 4.15.0: non-card invocation (blank tap / Home button / clear-all).
+        if (!fromCardTap && !gClearing) {
+            // Switcher opened inside an app: exit into THAT app with the exact same
+            // native card->app zoom as tapping its card.
+            NSInteger curIdx = VFCurrentAppLayoutIndex();
+            id curLayout = nil;
+            if (curIdx >= 0) {
+                SEL rsel = NSSelectorFromString(@"recentAppLayouts");
+                if ([self respondsToSelector:rsel]) {
+                    id arr = ((id (*)(id, SEL))objc_msgSend)(self, rsel);
+                    if ([arr isKindOfClass:[NSArray class]] && (NSUInteger)curIdx < [arr count])
+                        curLayout = arr[(NSUInteger)curIdx];
+                }
+            }
+            if (curLayout) {
+                layout = curLayout;
+                gVFPendingOpenIndex = curIdx;
+                gVFPendingOpenStamp = CFAbsoluteTimeGetCurrent();
+                fromCardTap = YES;
+            } else {
+                // Opened from Home / anywhere else: app->home style shrink + fade
+                // on a frozen frame until the switcher is completely gone.
+                if (VFPlayHomeZoomOutDismiss(self, VFExitTriggerToApp, layout, floating)) return YES;
+            }
+        }
+
         if (fromCardTap) {
             // ---- 4.10.0: use SpringBoard's OWN crisp card->app zoom (live snapshot,
             //      native easing). No overlay, no stretched screenshot, no stuck front
@@ -2323,7 +2499,6 @@ static void VFEnsureTapRecognizers(UIView *host) {
             //      native transition can actually complete. A watchdog forces the
             //      reliable non-animated teardown if it ever hangs (no lock-up).
             gVFInNativeToApp = YES;
-            
             if (gVFNativePollTimer) { dispatch_source_cancel(gVFNativePollTimer); gVFNativePollTimer = nil; }
             id coord = self;
             dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -2343,14 +2518,12 @@ static void VFEnsureTapRecognizers(UIView *host) {
                     gVFNativeTransEnded = NO;
                     gVFPendingOpenIndex = -1;
                     if (gVFNativePollTimer) { dispatch_source_cancel(gVFNativePollTimer); gVFNativePollTimer = nil; }
-                    
                     return;
                 }
                 if (ticks >= 11) {   // ~0.55s watchdog: end the in-flight native transaction ASAP
                     gVFInNativeToApp = NO;
                     gVFPendingOpenIndex = -1;
                     if (gVFNativePollTimer) { dispatch_source_cancel(gVFNativePollTimer); gVFNativePollTimer = nil; }
-                    
                     VFReplayTeardown(coord, VFExitTriggerToApp, layout, floating);
                 }
             });
@@ -2358,11 +2531,8 @@ static void VFEnsureTapRecognizers(UIView *host) {
             dispatch_resume(t);
             return %orig(layout, floating, YES);
         }
-        // 4.12: blank tap / Home / clear-all also funnel into this selector (with the
-        // Home layout). Do NOT build any overlay for them — tear down non-animated
-        // right here so the whole switcher disappears in a single frame and Home /
-        // the previous app shows immediately (fixes the semi-transparent residue).
-        
+
+        // clear-all or unsupported context: tear down non-animated, no overlay.
         if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
         gVFInNativeToApp = NO;
         gVFNativeTransEnded = NO;
@@ -2370,16 +2540,26 @@ static void VFEnsureTapRecognizers(UIView *host) {
         gVFPendingOpenIndex = -1;
         return %orig(layout, floating, NO);
     } else if (gVFExiting || gVFInNativeToApp) {
-        
         return YES;
     }
     return %orig(layout, floating, gEnabled ? NO : animated);
 }
 
 - (void)dismissMainSwitcherNoninteractivelyAnimated:(BOOL)animated {
-    // 4.11: blank tap / Home = INSTANT disappear, nothing lingers. Just tear the
-    // switcher down non-animated and let SpringBoard show Home / the previous app.
     if (!gVFReplaying && gEnabled) {
+        if (!gClearing && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
+            // 4.15.0:
+            //  - blank tap / Home while an app is behind the switcher -> play the
+            //    SAME native card->app zoom as tapping that app's card.
+            //  - blank tap / Home while on Home (or anything else) -> app->home
+            //    style shrink + fade until the switcher is completely gone.
+            NSInteger curIdx = VFCurrentAppLayoutIndex();
+            if (curIdx >= 0) {
+                VFOpenCardAtIndex(curIdx);
+                return;
+            }
+            if (VFPlayHomeZoomOutDismiss(self, VFExitTriggerMain, nil, NO)) return;
+        }
         if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
         gVFInNativeToApp = NO;
         gVFNativeTransEnded = NO;
@@ -2392,6 +2572,11 @@ static void VFEnsureTapRecognizers(UIView *host) {
 
 - (void)dismissAllSwitchersNoninteractivelyAnimated:(BOOL)animated {
     if (!gVFReplaying && gEnabled) {
+        if (!gClearing && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
+            NSInteger curIdx = VFCurrentAppLayoutIndex();
+            if (curIdx >= 0) { VFOpenCardAtIndex(curIdx); return; }
+            if (VFPlayHomeZoomOutDismiss(self, VFExitTriggerAll, nil, NO)) return;
+        }
         if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
         gVFInNativeToApp = NO;
         gVFNativeTransEnded = NO;
