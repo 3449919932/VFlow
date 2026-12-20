@@ -101,6 +101,7 @@
 #import <stdio.h>
 #import <stdarg.h>
 #import <math.h>
+#import <unistd.h>
 
 static NSString *const kVFPrefsPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.plist";
 #pragma mark - State
@@ -157,6 +158,24 @@ static BOOL VFIsHUDView(UIView *v);
 static BOOL VFViewIsInCard(UIView *v, UIView *stop);
 static BOOL VFAuthSwitcherVisible(UIView *host);
 static void VFFinishExitOverlay(void);
+static void VFRestoreDeferredViews(void);
+static NSUInteger gVFHomeSeq = 0;
+// 4.50 release: diagnostic logging is compiled out of public builds.
+// Set VFLOW_LOGGING=1 (or -DVFLOW_LOGGING=1) to restore VFlow.log output.
+#ifndef VFLOW_LOGGING
+#define VFLOW_LOGGING 0
+#endif
+#if VFLOW_LOGGING
+static void VFLogImpl(NSString *fmt, ...);
+#define VFLog(...) VFLogImpl(__VA_ARGS__)
+static void VFLogStack(NSString *tag, NSUInteger maxFrames) {
+    NSArray *st = [NSThread callStackSymbols];
+    for (NSUInteger i = 1; i < st.count && i <= maxFrames; i++) VFLog(@"%@ %@", tag, st[i]);
+}
+#else
+#define VFLog(...) ((void)0)
+#define VFLogStack(...) ((void)0)
+#endif
 
 #pragma mark - Pan scroll freeze / pan state cleanup
 
@@ -1253,6 +1272,38 @@ static UIView *gVFExitSheet = nil;  // full-screen container inside the overlay 
 static NSUInteger gVFExitToken = 0;
 static UIViewPropertyAnimator *gVFExitAnimator = nil;  // retained while the exit motion runs
 static dispatch_source_t gVFExitPollTimer = nil;       // watches for the native launch transition to end
+static void VFReplayTeardown(id coord, VFExitTrigger trigger, id layout, BOOL floating);
+static __weak id gVFExitCoordCtx = nil;
+static __weak id gVFExitLayoutCtx = nil;
+static VFExitTrigger gVFExitTriggerCtx = VFExitTriggerMain;
+static BOOL gVFExitFloatingCtx = NO;
+static BOOL gVFExitNeedsCleanup = NO;
+static BOOL gVFBurstGuard = NO;
+static BOOL gVFNativeHomeExit = NO;
+static BOOL gVFTrollPadGrid = NO;    // 4.37: vertical continuous grid from original VFlow layout (same card size ~147pt)
+#if VFLOW_LOGGING
+static char gVFLogPath[256] = {0};
+static int gVFLogInit = 0;
+static void VFLogImpl(NSString *fmt, ...) {
+    if (!gVFLogInit) {
+        gVFLogInit = 1;
+        const char *cands[] = {"/var/mobile/Library/Preferences/VFlow.log", "/var/tmp/VFlow.log", "/tmp/VFlow.log"};
+        for (int i = 0; i < 3; i++) {
+            FILE *tf = fopen(cands[i], "a");
+            if (tf) { fclose(tf); strncpy(gVFLogPath, cands[i], sizeof(gVFLogPath) - 1); break; }
+        }
+        VFLogImpl(@"---- VFlow log start ----");
+    }
+    if (!gVFLogPath[0]) return;
+    FILE *fp = fopen(gVFLogPath, "a");
+    if (!fp) return;
+    va_list ap; va_start(ap, fmt);
+    NSString *m = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    fprintf(fp, "%.3f [%d] %s\n", CFAbsoluteTimeGetCurrent(), (int)getpid(), [m UTF8String]);
+    fclose(fp);
+}
+#endif
 
 static void VFStopExitPoll(void) {
     if (gVFExitPollTimer) {
@@ -1298,12 +1349,19 @@ static void VFStartExitPoll(NSUInteger token, UIWindow *swin, NSTimeInterval dea
 }
 
 static void VFFinishExitOverlay(void) {
+    NSUInteger oldTok = gVFExitToken;
     gVFExitToken += 1;
     VFStopExitPoll();
     if (gVFExitAnimator) {
         [gVFExitAnimator stopAnimation:YES];
         gVFExitAnimator = nil;
     }
+    BOOL need = gVFExitNeedsCleanup;
+    gVFExitNeedsCleanup = NO;
+    id ctx = gVFExitCoordCtx;
+    VFExitTrigger trig = gVFExitTriggerCtx;
+    id lay = gVFExitLayoutCtx;
+    BOOL flt = gVFExitFloatingCtx;
     UIView *sheet = gVFExitSheet;
     gVFExitSheet = nil;
     if (sheet) {
@@ -1316,6 +1374,17 @@ static void VFFinishExitOverlay(void) {
         ow.hidden = YES;
         ow.rootViewController = nil;
     }
+    if (need && !gVFReplaying && ctx) {
+        UIView *hv = gVFHostView;
+        BOOL up = (hv && hv.window && !hv.window.hidden && hv.window.alpha > 0.05);
+        VFLog(@"FinishExit: token=%lu hostStillUp=%d ctx=%p", (unsigned long)oldTok, up, ctx);
+        if (up) {
+            VFLog(@"FinishExit: host still visible -> replay teardown trigger=%ld", (long)trig);
+            VFReplayTeardown(ctx, trig, lay, flt);
+        }
+    }
+    gVFExitCoordCtx = nil;
+    gVFExitLayoutCtx = nil;
     gVFExiting = NO;
 }
 
@@ -1424,49 +1493,174 @@ static void VFReplayTeardown(id coord, VFExitTrigger trigger, id layout, BOOL fl
 // underneath, then play an app->home style zoom-out (shrink to the centre and fade
 // until completely gone) on the frozen frame.
 static BOOL VFPlayHomeZoomOutDismiss(id coord, VFExitTrigger trigger, id layout, BOOL floating) {
-    if (!coord || gVFExiting) return NO;
+    VFLog(@"VFPlayHome: enter coord=%p trigger=%ld exiting=%d native=%d clearing=%d", coord, (long)trigger, gVFExiting, gVFInNativeToApp, gClearing);
+    if (!coord || gVFExiting) { VFLog(@"VFPlayHome: early return coord=%p exiting=%d", coord, gVFExiting); return NO; }
     UIView *host = gVFHostView;
     UIWindow *swin = host.window;
-    if (!swin || swin.hidden || swin.alpha < 0.05) return NO;
+    if (!swin || swin.hidden || swin.alpha < 0.05) {
+        VFLog(@"VFPlayHome: host window unavailable host=%p win=%p hidden=%d alpha=%.2f", host, swin, swin ? swin.hidden : -1, swin ? swin.alpha : -1.0);
+        return NO;
+    }
     VFCancelPanOverlay();
+    gVFExiting = YES;
     CGFloat snapScale = swin.screen ? swin.screen.scale : [UIScreen mainScreen].scale;
     if (snapScale < 1.0) snapScale = 1.0;
+    UIView *gearV = nil; UIView *settingsV = nil;
+    @try { gearV = [host valueForKey:@"gearButton"]; settingsV = [host valueForKey:@"settingsView"]; } @catch (NSException *e) { gearV = nil; settingsV = nil; }
+    BOOL gearWasHidden = gearV ? gearV.hidden : YES;
+    BOOL settingsWasHidden = settingsV ? settingsV.hidden : YES;
+    if (gearV) gearV.hidden = YES;
+    if (settingsV) settingsV.hidden = YES;
     UIImage *snap = VFCaptureWindowImage(swin);
-    if (!snap || !snap.CGImage) return NO;
+    if (!snap || !snap.CGImage) {
+        if (gearV) gearV.hidden = gearWasHidden;
+        if (settingsV) settingsV.hidden = settingsWasHidden;
+        gVFExiting = NO;
+        VFLog(@"VFPlayHome: snapshot failed -> abort");
+        return NO;
+    }
     UIView *root = nil;
     UIWindow *ovw = VFExitOverlayShell(swin, &root);
-    if (!ovw || !root) return NO;
+    if (!ovw || !root) {
+        if (gearV) gearV.hidden = gearWasHidden;
+        if (settingsV) settingsV.hidden = settingsWasHidden;
+        gVFExiting = NO;
+        VFLog(@"VFPlayHome: overlay shell failed -> abort");
+        return NO;
+    }
 
     gVFExitToken += 1;
     NSUInteger token = gVFExitToken;
     VFStopExitPoll();
     if (gVFExitAnimator) { [gVFExitAnimator stopAnimation:YES]; gVFExitAnimator = nil; }
 
-    UIView *sheet = [[UIView alloc] initWithFrame:root.bounds];
-    sheet.backgroundColor = [UIColor clearColor];
-    sheet.userInteractionEnabled = NO;
-    [root addSubview:sheet];
-    UIImageView *shot = VFExitImageView(snap, sheet.bounds);
-    shot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [sheet addSubview:shot];
+    CGFloat W = root.bounds.size.width, H = root.bounds.size.height;
+    if (W < 1.0 || H < 1.0) {
+        ovw.hidden = YES; ovw.rootViewController = nil;
+        gVFExiting = NO;
+        VFLog(@"VFPlayHome: bad bounds %.1fx%.1f -> abort", W, H);
+        return NO;
+    }
+
+    UIView *container = [[UIView alloc] initWithFrame:root.bounds];
+    container.backgroundColor = [UIColor clearColor];
+    container.userInteractionEnabled = NO;
+    container.clipsToBounds = YES;
+    [root addSubview:container];
     gVFExitWindow = ovw;
-    gVFExitSheet = sheet;
-    gVFExiting = YES;
+    gVFExitSheet = container;
     ovw.hidden = NO;
-
-    // teardown underneath the frozen frame (non-animated) right now
+    gVFExitCoordCtx = coord;
+    gVFExitLayoutCtx = layout;
+    gVFExitTriggerCtx = trigger;
+    gVFExitFloatingCtx = floating;
+    gVFExitNeedsCleanup = YES;
+    VFLog(@"VFPlayHome: token=%lu snapshot=%.0fx%.0f scale=%.1f overlay=%.0fx%.0f -> teardown", (unsigned long)token, snap.size.width, snap.size.height, snapScale, W, H);
     VFReplayTeardown(coord, trigger, layout, floating);
+    UIView *hvAfter = gVFHostView;
+    VFLog(@"VFPlayHome: teardown done hostWin=%p hidden=%d alpha=%.2f", hvAfter ? hvAfter.window : nil, (hvAfter && hvAfter.window) ? hvAfter.window.hidden : -1, (hvAfter && hvAfter.window) ? hvAfter.window.alpha : -1.0);
+    if (gearV) gearV.hidden = gearWasHidden;
+    if (settingsV) settingsV.hidden = settingsWasHidden;
 
-    // 4.16.0: app->home style: extend outward (scale up) and fade softly, fast
-    [UIView animateWithDuration:0.24 delay:0.0
-                        options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState)
-                     animations:^{
-        sheet.transform = CGAffineTransformMakeScale(1.16, 1.16);
-        sheet.alpha = 0.0;
-    } completion:^(BOOL finished) {
+    // 4.24.0: break the frozen switcher frame into small particles that scatter outward and vanish (immediate teardown done above).
+    CGImageRef full = snap.CGImage;
+    size_t imgW = CGImageGetWidth(full), imgH = CGImageGetHeight(full);
+    CGFloat imgScale = snap.scale > 0.5 ? snap.scale : snapScale;
+    const CGFloat cellPt = 10.0;
+    NSUInteger cols = (NSUInteger)ceil(W / cellPt), rows = (NSUInteger)ceil(H / cellPt);
+    NSMutableArray<CALayer *> *parts = [NSMutableArray arrayWithCapacity:cols * rows];
+    NSUInteger maxCols = 44; // cap for safety on big screens
+    if (cols > maxCols) { cols = maxCols; }
+    NSUInteger maxRows = 76;
+    if (rows > maxRows) { rows = maxRows; }
+    CGFloat cw = W / (CGFloat)cols, ch = H / (CGFloat)rows;
+    for (NSUInteger r = 0; r < rows; r++) {
+        for (NSUInteger c = 0; c < cols; c++) {
+            CGFloat x0 = (CGFloat)c * cw, y0 = (CGFloat)r * ch;
+            CGFloat pw = MIN(cw, W - x0), ph = MIN(ch, H - y0);
+            if (pw < 0.5 || ph < 0.5) continue;
+            size_t px0 = (size_t)floor(x0 * imgScale), py0 = (size_t)floor(y0 * imgScale);
+            size_t px1 = (size_t)MIN((double)imgW, ceil((x0 + pw) * imgScale));
+            size_t py1 = (size_t)MIN((double)imgH, ceil((y0 + ph) * imgScale));
+            if (px1 <= px0 + 1 || py1 <= py0 + 1) continue;
+            CGRect px = CGRectMake((CGFloat)px0, (CGFloat)py0, (CGFloat)(px1 - px0), (CGFloat)(py1 - py0));
+            CGImageRef cg = CGImageCreateWithImageInRect(full, px);
+            if (!cg) continue;
+            CALayer *part = [CALayer layer];
+            part.bounds = CGRectMake(0, 0, pw, ph);
+            part.position = CGPointMake(x0 + pw * 0.5, y0 + ph * 0.5);
+            part.contents = (__bridge id)cg;
+            part.contentsScale = imgScale;
+            part.contentsGravity = kCAGravityResize;
+            part.cornerRadius = 1.4;
+            part.masksToBounds = YES;
+            [container.layer addSublayer:part];
+            [parts addObject:part];
+            CGImageRelease(cg);
+        }
+    }
+    if (parts.count == 0) { VFLog(@"VFPlayHome: no particles -> finish"); VFFinishExitOverlay(); return YES; }
+
+    CFTimeInterval now = CACurrentMediaTime();
+    const CFTimeInterval baseDur = 0.50, varDur = 0.18, maxDelay = 0.06;
+    CGFloat cx0 = W * 0.5, cy0 = H * 0.5;
+    for (CALayer *part in parts) {
+        CGPoint p0 = part.position;
+        CGFloat dx = p0.x - cx0, dy = p0.y - cy0;
+        CGFloat len = sqrt(dx * dx + dy * dy);
+        if (len < 24.0) {
+            CGFloat ang = ((CGFloat)arc4random_uniform(3600)) / 10.0 * (CGFloat)M_PI / 180.0;
+            dx = cos(ang); dy = sin(ang); len = 1.0;
+        }
+        dx /= len; dy /= len;
+        CGFloat jitter = (((CGFloat)arc4random_uniform(2000)) / 1000.0 - 1.0) * 0.35; // -0.35..0.35 rad
+        CGFloat ca = cos(jitter), sa = sin(jitter);
+        CGFloat ux = dx * ca - dy * sa, uy = dx * sa + dy * ca;
+        CGFloat dist = 34.0 + (CGFloat)arc4random_uniform(90); // 34..123 pt drift
+        CGPoint p1 = CGPointMake(p0.x + ux * dist, p0.y + uy * dist - 8.0);
+        CGFloat bend = (((CGFloat)arc4random_uniform(2000)) / 1000.0 - 1.0) * dist * 0.22;
+        CGPoint ctrl = CGPointMake(p0.x + ux * dist * 0.5 - uy * bend, p0.y + uy * dist * 0.5 + ux * bend - 4.0);
+        UIBezierPath *path = [UIBezierPath bezierPath];
+        [path moveToPoint:p0];
+        [path addQuadCurveToPoint:p1 controlPoint:ctrl];
+
+        CFTimeInterval dur = baseDur + ((CGFloat)arc4random_uniform(180) / 1000.0);
+        CFTimeInterval delay = ((CGFloat)arc4random_uniform(60) / 1000.0);
+
+        CAKeyframeAnimation *pos = [CAKeyframeAnimation animationWithKeyPath:@"position"];
+        pos.path = path.CGPath;
+        pos.calculationMode = kCAAnimationPaced;
+        pos.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+
+        CAKeyframeAnimation *op = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+        op.values = @[@1.0, @1.0, @0.0];
+        op.keyTimes = @[@0.0, @0.30, @1.0];
+        op.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
+                               [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn]];
+
+        CAKeyframeAnimation *sc = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
+        CGFloat endScale = 0.16 + ((CGFloat)arc4random_uniform(220) / 1000.0);
+        CGFloat rot = (((CGFloat)arc4random_uniform(2000)) / 1000.0 - 1.0) * 1.0;
+        CATransform3D endTf = CATransform3DConcat(CATransform3DMakeRotation(rot, 0, 0, 1),
+                                                  CATransform3DMakeScale(endScale, endScale, 1.0));
+        sc.values = @[[NSValue valueWithCATransform3D:CATransform3DIdentity],
+                      [NSValue valueWithCATransform3D:endTf]];
+        sc.keyTimes = @[@0.0, @1.0];
+        sc.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn]];
+
+        CAAnimationGroup *grp = [CAAnimationGroup animation];
+        grp.animations = @[pos, op, sc];
+        grp.duration = dur;
+        grp.beginTime = now + delay;
+        grp.fillMode = kCAFillModeBoth;
+        grp.removedOnCompletion = NO;
+        [part addAnimation:grp forKey:@"vfg.particle"];
+    }
+    VFLog(@"VFPlayHome: particle burst started parts=%lu dur~%.2f", (unsigned long)parts.count, maxDelay + baseDur + varDur);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((maxDelay + baseDur + varDur + 0.06) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (token == gVFExitToken) VFFinishExitOverlay();
-    }];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((maxDelay + baseDur + varDur + 0.30) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (token == gVFExitToken) VFFinishExitOverlay();
     });
     return YES;
@@ -1950,7 +2144,7 @@ static NSRange VFVisibleRangeForOffset(SBMixedGridSwitcherModifier *m, CGPoint o
 
 static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
     if (!sv) return NO;
-    if (gVFInNativeToApp) return NO;   // let native transition drive its scroll views
+    if (gVFTrollPadGrid || gVFInNativeToApp || gVFNativeHomeExit) return NO;
     if (VFIsHUDView(sv)) return NO;            // HUD's own debug UITextView lives under the switcher host
     if (VFViewIsInCard(sv, nil)) return NO;    // scroll views inside a card snapshot are not the grid
     Class sc = NSClassFromString(@"SBAppSwitcherScrollView");
@@ -1967,6 +2161,7 @@ static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
 }
 
 static void VFConfigureSwitcherScrollView(UIScrollView *sv) {
+    if (gVFTrollPadGrid) return;
     if (!sv || gVFExiting) return;
     if (sv.pagingEnabled != NO) sv.pagingEnabled = NO;
     if (sv.alwaysBounceVertical != YES) sv.alwaysBounceVertical = YES;
@@ -2013,9 +2208,9 @@ static double CardScaleTargetForStyle(void) {
     switch (cardStyle) {
         case 0: return 0.30;
         case 1: return 0.34;
-        case 2: return 0.38;
+        case 2: return 0.35;
         case 3: return 0.42;
-        default: return 0.38;
+        default: return 0.35;
     }
 }
 static double CardScaleFactorForStyle(void) { return CardScaleTargetForStyle() / 0.30; }
@@ -2046,22 +2241,35 @@ static double SpacingMultiplier(BOOL vertical) {
     if (gEnabled) return 2; // native iPad grid switcher
     return %orig;
 }
+- (long long)effectiveSwitcherStyle {
+    if (gEnabled) return 2;
+    return %orig;
+}
+- (double)gridSwitcherPageScale {
+    if (gVFTrollPadGrid) return 0.35;
+    return %orig;
+}
 - (double)appExposeNonFloatingSingleRowScale { return SettingsScaledAppExposeValue(%orig); }
 - (double)appExposeNonFloatingDoubleRowScale { return SettingsScaledAppExposeValue(%orig); }
 - (double)appExposeFloatingDoubleRowScale { return SettingsScaledAppExposeValue(%orig); }
 - (double)gridSwitcherHorizontalInterpageSpacingPortrait {
+    if (gVFTrollPadGrid) return 26.0;
     double value = %orig; if (gEnabled) value *= SpacingMultiplier(NO); return value;
 }
 - (double)gridSwitcherVerticalNaturalSpacingPortrait {
+    if (gVFTrollPadGrid) return 42.0;
     double value = %orig; if (gEnabled) value *= SpacingMultiplier(YES); return value;
 }
 - (double)gridSwitcherHorizontalInterpageSpacingLandscape {
+    if (gVFTrollPadGrid) return 10.0;
     double value = %orig; if (gEnabled) value *= SpacingMultiplier(NO); return value;
 }
 - (double)gridSwitcherVerticalNaturalSpacingLandscape {
+    if (gVFTrollPadGrid) return 40.0;
     double value = %orig; if (gEnabled) value *= SpacingMultiplier(YES); return value;
 }
 - (double)spacingBetweenLeadingEdgeAndIcon {
+    if (gVFTrollPadGrid) return 8.0;
     double value = %orig;
     if (gEnabled) return MIN(value, 8.0);
     return value;
@@ -2087,12 +2295,12 @@ static double SpacingMultiplier(BOOL vertical) {
 }
 
 - (double)scaleForIndex:(unsigned long long)index {
-    if (gEnabled) return gVFNativeScale;
+    if (gEnabled && !gVFTrollPadGrid) return gVFNativeScale;
     return %orig(index);
 }
 
 - (CGRect)frameForIndex:(unsigned long long)index {
-    if (!gEnabled) return %orig(index);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(index);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return CGRectZero;
     CGFloat oy = VFCurrentOffsetY(self);
@@ -2104,14 +2312,14 @@ static double SpacingMultiplier(BOOL vertical) {
 }
 
 - (CGRect)scaledFrameForIndex:(unsigned long long)index {
-    if (!gEnabled) return %orig(index);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(index);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return CGRectZero;
     return VFCellFrame(L, (NSUInteger)index, VFCurrentOffsetY(self));
 }
 
 - (CGRect)_frameForIndex:(unsigned long long)index applyScrollViewContentOffset:(BOOL)apply {
-    if (!gEnabled) return %orig(index, apply);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(index, apply);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return CGRectZero;
     CGFloat oy = apply ? VFCurrentOffsetY(self) : 0.0;
@@ -2119,43 +2327,43 @@ static double SpacingMultiplier(BOOL vertical) {
 }
 
 - (NSRange)_visibleAppLayoutRangeForContentOffset:(CGPoint)offset {
-    if (!gEnabled) return %orig(offset);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(offset);
     return VFVisibleRangeForOffset(self, offset);
 }
 
 - (NSRange)_visibleAppLayoutRangeForContentOffset:(CGPoint)offset lastVisibleIndex:(unsigned long long)last {
-    if (!gEnabled) return %orig(offset, last);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(offset, last);
     return VFVisibleRangeForOffset(self, offset);
 }
 
 - (NSRange)rangeOfVisibleAppLayouts {
-    if (!gEnabled) return %orig;
+    if (!gEnabled || gVFTrollPadGrid) return %orig;
     return VFVisibleRangeForOffset(self, CGPointMake(0.0, VFCurrentOffsetY(self)));
 }
 
 - (BOOL)isIndexVisible:(unsigned long long)index {
-    if (!gEnabled) return %orig(index);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(index);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return NO;
     return CGRectIntersectsRect(VFCellFrame(L, (NSUInteger)index, VFCurrentOffsetY(self)), L.bounds);
 }
 
 - (BOOL)isIndexFullyVisible:(unsigned long long)index {
-    if (!gEnabled) return %orig(index);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(index);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return NO;
     return CGRectContainsRect(L.bounds, VFCellFrame(L, (NSUInteger)index, VFCurrentOffsetY(self)));
 }
 
 - (unsigned long long)_indexOfLeadingCard {
-    if (!gEnabled) return %orig;
+    if (!gEnabled || gVFTrollPadGrid) return %orig;
     NSRange r = VFVisibleRangeForOffset(self, CGPointMake(0.0, VFCurrentOffsetY(self)));
     if (r.length == 0) return 0;
     return (unsigned long long)r.location;
 }
 
 - (unsigned long long)_numberOfOffScreenTrailingFullScreenCardsForContentOffset:(CGPoint)offset {
-    if (!gEnabled) return %orig(offset);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(offset);
     NSUInteger count = VFModifierCount(self);
     NSRange r = VFVisibleRangeForOffset(self, offset);
     if (r.length == 0) return 0;
@@ -2164,7 +2372,7 @@ static double SpacingMultiplier(BOOL vertical) {
 }
 
 - (CGPoint)contentOffsetForIndex:(unsigned long long)index alignment:(long long)alignment {
-    if (!gEnabled) return %orig(index, alignment);
+    if (!gEnabled || gVFTrollPadGrid) return %orig(index, alignment);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count || L.count == 0) return CGPointZero;
     CGRect cell = VFCellFrame(L, (NSUInteger)index, 0.0);
@@ -2188,7 +2396,7 @@ static double SpacingMultiplier(BOOL vertical) {
 // ---- Scroll view hooks (vertical continuous scrolling) ----
 static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
     if (!sv) return NO;
-    if (gVFInNativeToApp) return NO;   // let native transition drive its scroll views
+    if (gVFTrollPadGrid || gVFInNativeToApp || gVFNativeHomeExit) return NO;
     NSString *cn = NSStringFromClass([sv class]);
     return [cn containsString:@"Switcher"] && [cn containsString:@"ScrollView"];
 }
@@ -2266,6 +2474,7 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 // pan they accept is VFlow's horizontal swipe-to-delete. Native tap recognizers inside
 // the switcher are disabled as well so our tap recognizer is the single tap authority.
 static void VFApplyVerticalDragLock(UIView *root) {
+    if (gVFTrollPadGrid) return;
     if (!root || !gEnabled || gVFExiting) return;
 
     NSMutableSet *protectedPans = [NSMutableSet set];
@@ -2377,6 +2586,70 @@ static void VFEnsureTapRecognizers(UIView *host) {
     }
 }
 
+static void VFTuneTrollPadGrid(UIView *root) {
+    if (!root || !gVFTrollPadGrid) return;
+    NSMutableArray *q = [NSMutableArray arrayWithObject:root];
+    int n = 0, logged = 0;
+    while (q.count && n < 2500) {
+        UIView *v = q.firstObject; [q removeObjectAtIndex:0]; n++;
+        NSString *cn = NSStringFromClass([v class]);
+        BOOL interesting = ([cn containsString:@"ItemContainer"] || [cn containsString:@"Header"] || [cn isEqualToString:@"SBAppSwitcherScrollView"]);
+        if (interesting && logged < 24 && !v.hidden) {
+            CGRect wr = [v convertRect:v.bounds toView:root.window];
+            if (wr.size.width > 1 && wr.size.height > 1 && CGRectIntersectsRect(wr, root.bounds)) {
+                logged++;
+                if ([v isKindOfClass:[UIScrollView class]]) {
+                    UIScrollView *sv = (UIScrollView *)v;
+                    VFLog(@"  GRID-V %@ f=(%.0f,%.0f %.0fx%.0f) off=%.0f size=%.0f", cn,
+                          wr.origin.x, wr.origin.y, wr.size.width, wr.size.height, sv.contentOffset.x, sv.contentSize.width);
+                } else {
+                    VFLog(@"  GRID-V %@ f=(%.0f,%.0f %.0fx%.0f) a=%.2f", cn,
+                          wr.origin.x, wr.origin.y, wr.size.width, wr.size.height, v.alpha);
+                }
+            }
+        }
+        for (UIView *sub in v.subviews) [q addObject:sub];
+    }
+}
+
+// 4.44 diagnostic: entity Home button event sequence (no behavior change).
+%hook SBUIController
+- (BOOL)clickedMenuButton {
+    gVFHomeSeq++;
+    VFLog(@"HOME #%lu clickedMenuButton self=%p", (unsigned long)gVFHomeSeq, self);
+    VFLogStack(@"HOME-STACK", 8);
+    return %orig;
+}
+- (BOOL)handleHomeButtonSinglePressUp {
+    gVFHomeSeq++;
+    VFLog(@"HOME #%lu handleHomeButtonSinglePressUp self=%p", (unsigned long)gVFHomeSeq, self);
+    VFLogStack(@"HOME-STACK", 8);
+    return %orig;
+}
+- (BOOL)handleHomeButtonDoublePressDown {
+    gVFHomeSeq++;
+    VFLog(@"HOME #%lu handleHomeButtonDoublePressDown (down) self=%p", (unsigned long)gVFHomeSeq, self);
+    return %orig;
+}
+- (BOOL)handleHomeButtonSinglePressUpWithSourceType:(long long)type {
+    VFLog(@"HOME-UP seq=%lu handleHomeButtonSinglePressUpWithSourceType type=%lld self=%p", (unsigned long)gVFHomeSeq, type, self);
+    return %orig;
+}
+- (BOOL)handleMenuDoubleTap {
+    gVFHomeSeq++;
+    VFLog(@"HOME #%lu handleMenuDoubleTap self=%p", (unsigned long)gVFHomeSeq, self);
+    return %orig;
+}
+%end
+
+%hook SpringBoard
+- (void)_simulateHomeButtonPress {
+    gVFHomeSeq++;
+    VFLog(@"HOME #%lu _simulateHomeButtonPress self=%p", (unsigned long)gVFHomeSeq, self);
+    %orig;
+}
+%end
+
 %hook SBFluidSwitcherViewController
 
 - (BOOL)isDevicePad {
@@ -2385,6 +2658,16 @@ static void VFEnsureTapRecognizers(UIView *host) {
 }
 
 - (void)viewWillAppear:(BOOL)animated {
+    VFLog(@"LIFE viewWillAppear homeSeq=%lu exiting=%d replaying=%d native=%d burstGuard=%d", (unsigned long)gVFHomeSeq, gVFExiting, gVFReplaying, gVFInNativeToApp, gVFBurstGuard);
+    if (gEnabled && !gVFExiting) VFRestoreDeferredViews();
+    if (gEnabled && gVFTrollPadGrid) {
+        gVFTrollPadGrid = NO;
+        VFLog(@"LIFE restore vertical layout for fresh appearance");
+    }
+    if (gEnabled && gVFExiting && !gVFReplaying) {
+        gVFBurstGuard = YES;
+        VFLog(@"LIFE viewWillAppear during exit -> burst phantom detected");
+    }
     if (gEnabled) gVFHostView = self.view;
     [[VFHUD shared] setVisible:NO];
     %orig;
@@ -2393,10 +2676,30 @@ static void VFEnsureTapRecognizers(UIView *host) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     if (!gEnabled) return;
+    VFLog(@"LIFE viewDidAppear homeSeq=%lu exiting=%d replaying=%d native=%d burstGuard=%d", (unsigned long)gVFHomeSeq, gVFExiting, gVFReplaying, gVFInNativeToApp, gVFBurstGuard);
+    if (gEnabled && gVFTrollPadGrid && !gVFExiting) { gVFTrollPadGrid = NO; VFLog(@"LIFE force vertical layout at viewDidAppear"); }
+    if (!gVFReplaying && (gVFExiting || gVFBurstGuard)) {
+        if (gVFExiting) gVFBurstGuard = YES;
+        else gVFBurstGuard = NO;
+        VFLog(@"LIFE viewDidAppear suppressed (rapid Home burst): exiting=%d", gVFExiting);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.015 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            VFLog(@"LIFE burst force-close firing original nonanimated dismiss");
+            gVFReplaying = YES;
+            @try {
+                id coord = VFCoordinator();
+                SEL s1 = NSSelectorFromString(@"dismissAllSwitchersNoninteractivelyAnimated:");
+                if (coord && [coord respondsToSelector:s1])
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, s1, NO);
+            } @catch (NSException *e) {}
+            gVFReplaying = NO;
+        });
+        return;
+    }
     // 4.11: a fresh switcher appearance always starts from a clean slate — drop any
     // leftover overlay / transition flags from an interrupted exit (fixes the rare
     // "card stuck on top of the app" and quick re-open being dismissed again).
     gVFNativeTransEnded = NO;
+    if (gVFNativeHomeExit) { VFLog(@"LIFE reset nativeHomeExit at fresh appear"); gVFNativeHomeExit = NO; gSpoofPadIdiom = NO; }
     if (gVFInNativeToApp) {
         // user re-opened the switcher while SpringBoard's native toApp transition was
         // still in flight — drop its watchdog so it cannot tear down this fresh switcher.
@@ -2404,7 +2707,7 @@ static void VFEnsureTapRecognizers(UIView *host) {
     }
     gVFInNativeToApp = NO;
     if (gVFNativePollTimer) { dispatch_source_cancel(gVFNativePollTimer); gVFNativePollTimer = nil; }
-    if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
+    if (!gVFExiting && (gVFExitWindow || gVFExitSheet)) VFFinishExitOverlay();
     gVFHostView = self.view;
     VFLoadPrefs();
     double now = CFAbsoluteTimeGetCurrent();
@@ -2412,6 +2715,12 @@ static void VFEnsureTapRecognizers(UIView *host) {
 
     VFCancelPanOverlay();
     
+    if (gVFTrollPadGrid) {
+        [[VFHUD shared] setVisible:NO];
+        VFLog(@"LIFE vertical grid mode 4.50 (toggleMain intercept + eased collapse)");
+        VFTuneTrollPadGrid(self.view);
+        return;
+    }
     VFEnsureTapRecognizers(self.view);
     VFConfigureScrollViewsInView(self.view, 0);
     [[VFHUD shared] setVisible:NO];
@@ -2427,7 +2736,7 @@ static void VFEnsureTapRecognizers(UIView *host) {
 - (void)viewDidLayoutSubviews {
     %orig;
     if ([VFHUD shared].hostView == self.view) [[VFHUD shared] layoutHUD];
-    if (gEnabled && !gVFExiting) {
+    if (gEnabled && !gVFExiting && !gVFNativeHomeExit) {
         double now = CFAbsoluteTimeGetCurrent();
         if (now - gVFLastDragLockPass >= 0.25) {
             gVFLastDragLockPass = now;
@@ -2437,7 +2746,9 @@ static void VFEnsureTapRecognizers(UIView *host) {
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
-    
+    VFLog(@"LIFE viewWillDisappear homeSeq=%lu exiting=%d replaying=%d native=%d", (unsigned long)gVFHomeSeq, gVFExiting, gVFReplaying, gVFInNativeToApp);
+    VFLog(@"LIFE viewWillDisappear flags: nativeHomeExit=%d", gVFNativeHomeExit);
+    if (!gVFExiting && !gVFReplaying) VFLogStack(@"VANISH-STACK", 12);
     gLastDisappearTime = CFAbsoluteTimeGetCurrent();
     [[VFHUD shared] setVisible:NO];
     %orig;
@@ -2445,14 +2756,150 @@ static void VFEnsureTapRecognizers(UIView *host) {
 
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
+    VFLog(@"LIFE viewDidDisappear homeSeq=%lu exiting=%d replaying=%d native=%d", (unsigned long)gVFHomeSeq, gVFExiting, gVFReplaying, gVFInNativeToApp);
+    if (gVFNativeHomeExit) { VFLog(@"LIFE reset nativeHomeExit at didDisappear"); gVFNativeHomeExit = NO; gSpoofPadIdiom = NO; }
     if (gVFInNativeToApp) gVFNativeTransEnded = YES;
     VFCancelPanOverlay();
     gLastDisappearTime = CFAbsoluteTimeGetCurrent();
     [[VFHUD shared] setVisible:NO];
-    
 }
 
 %end
+
+
+@interface VFRestoreEntry : NSObject
+@property (nonatomic, weak) UIView *view;
+@property (nonatomic) CGAffineTransform transform;
+@property (nonatomic) CGFloat alpha;
+@end
+@implementation VFRestoreEntry
+@end
+static NSMutableArray *gVFDeferredRestore = nil;
+static void VFCenterExitReplay(id coord) {
+    gVFReplaying = YES;
+    @try {
+        SEL s = NSSelectorFromString(@"dismissAllSwitchersNoninteractivelyAnimated:");
+        if (coord && [coord respondsToSelector:s])
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, s, NO);
+    } @catch (NSException *e) {}
+    gVFReplaying = NO;
+}
+static void VFRestoreDeferredViews(void) {
+    if (!gVFDeferredRestore.count) return;
+    NSUInteger n = 0;
+    for (VFRestoreEntry *e in gVFDeferredRestore) {
+        UIView *v = e.view;
+        if (!v) { VFLog(@"CENTER-EXIT restore entry deallocated"); continue; }
+        BOOL inHost = (gVFHostView && [v isDescendantOfView:gVFHostView]);
+        VFLog(@"CENTER-EXIT restore %@ addr=%p inHost=%d sup=%s alpha=%.2f homeSeq=%lu",
+              NSStringFromClass([v class]), v, inHost,
+              v.superview ? class_getName([v.superview class]) : "nil",
+              v.alpha, (unsigned long)gVFHomeSeq);
+        v.transform = e.transform;
+        v.alpha = e.alpha;
+        n++;
+    }
+    VFLog(@"CENTER-EXIT deferred restore views=%lu homeSeq=%lu", (unsigned long)n, (unsigned long)gVFHomeSeq);
+    (void)n;
+    [gVFDeferredRestore removeAllObjects];
+}
+
+// 4.41: layout-agnostic Home exit. Animate the visible native card views (no snapshot)
+// toward screen center, then replay SpringBoard's own non-animated teardown. This avoids
+// the vertical-layout vs native-page mismatch and ignores repeated Home presses mid-exit.
+static BOOL VFCollapseExitAndDismiss(id coord) {
+    if (gVFExiting) return YES;
+    UIView *host = gVFHostView;
+    if (!host || !host.window) {
+        VFLog(@"CENTER-EXIT no host -> nonanimated cleanup");
+        gVFExiting = YES;
+        VFCenterExitReplay(coord);
+        gVFExiting = NO;
+        return YES;
+    }
+    CGRect winB = host.window.bounds;
+    NSMutableArray *cards = [NSMutableArray array];
+    NSMutableArray *headers = [NSMutableArray array];
+    NSMutableArray *q = [NSMutableArray arrayWithObject:host];
+    int visited = 0;
+    while (q.count && visited < 1600) {
+        UIView *v = q.lastObject; [q removeLastObject]; visited++;
+        if (VFIsHUDView(v)) continue;
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn containsString:@"ItemContainerHeaderView"]) {
+            CGRect r = [v convertRect:v.bounds toView:host.window];
+            if (!v.hidden && v.alpha > 0.05 && r.size.width > 4 && r.size.height > 2 && CGRectIntersectsRect(r, winB))
+                [headers addObject:v];
+        } else if (VFIsCardContainerClass(cn)) {
+            CGRect r = [v convertRect:v.bounds toView:host.window];
+            if (!v.hidden && v.alpha > 0.05 && r.size.width > 20 && r.size.height > 20 && CGRectIntersectsRect(r, winB)) {
+                BOOL nested = NO;
+                UIView *a = v.superview; int h = 0;
+                while (a && h < 6) {
+                    if (VFIsCardContainerClass(NSStringFromClass([a class]))) { nested = YES; break; }
+                    a = a.superview; h++;
+                }
+                if (!nested) [cards addObject:v];
+            }
+        }
+        for (UIView *sub in v.subviews) [q addObject:sub];
+    }
+    if (cards.count == 0) {
+        // 4.42: rapid repeated Home after a completed exit: cards are already collapsed
+        // (alpha 0, restore deferred). Never fall back to the native animated path.
+        VFLog(@"CENTER-EXIT no visible cards (pendingRestore=%lu) homeSeq=%lu -> nonanimated cleanup", (unsigned long)gVFDeferredRestore.count, (unsigned long)gVFHomeSeq);
+        gVFExiting = YES;
+        VFCenterExitReplay(coord);
+        gVFExiting = NO;
+        return YES;
+    }
+    VFLog(@"CENTER-EXIT start cards=%lu headers=%lu homeSeq=%lu", (unsigned long)cards.count, (unsigned long)headers.count, (unsigned long)gVFHomeSeq);
+    gVFExiting = YES;
+    CGPoint center = CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds));
+    if (!gVFDeferredRestore) gVFDeferredRestore = [NSMutableArray array];
+    for (UIView *v in cards) {
+        VFRestoreEntry *e = [VFRestoreEntry new]; e.view = v; e.transform = v.transform; e.alpha = v.alpha;
+        [gVFDeferredRestore addObject:e];
+        VFLog(@"CENTER-EXIT card %@", NSStringFromClass([v class]));
+    }
+    for (UIView *hv in headers) {
+        VFRestoreEntry *e = [VFRestoreEntry new]; e.view = hv; e.transform = hv.transform; e.alpha = hv.alpha;
+        [gVFDeferredRestore addObject:e];
+    }
+    for (UIView *v in cards) {
+        UIView *sup = v.superview;
+        CGPoint target = sup ? [host convertPoint:center toView:sup] : v.center;
+        CGFloat dx = target.x - v.center.x;
+        CGFloat dy = target.y - v.center.y;
+        CGAffineTransform t0 = v.transform;
+        CGAffineTransform t1 = CGAffineTransformConcat(CGAffineTransformMakeTranslation(dx, dy),
+                                                      CGAffineTransformConcat(CGAffineTransformMakeScale(0.18, 0.18), t0));
+        // 4.46: accelerate toward center (native dismiss feel) and fade near the end,
+        // so cards stay readable during most of the converge instead of ghosting early.
+        [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+            v.transform = t1;
+        } completion:nil];
+        [UIView animateWithDuration:0.15 delay:0.11 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+            v.alpha = 0.0;
+        } completion:nil];
+    }
+    for (UIView *hv in headers) {
+        [UIView animateWithDuration:0.16 delay:0.02 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+            hv.alpha = 0.0;
+        } completion:nil];
+    }
+    __weak UIView *wh = host;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.29 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        (void)wh;
+        VFCenterExitReplay(coord);
+        // Do NOT restore alpha/transform here: SpringBoard may still keep one focused
+        // container alive briefly and restoring would resurrect it on Home. Restore is
+        // deferred to the next viewWillAppear instead.
+        gVFExiting = NO;
+        VFLog(@"CENTER-EXIT finished (restore deferred) homeSeq=%lu", (unsigned long)gVFHomeSeq);
+    });
+    return YES;
+}
 
 %hook SBMainSwitcherControllerCoordinator
 
@@ -2461,6 +2908,7 @@ static void VFEnsureTapRecognizers(UIView *host) {
 // the SAME selector non-animated (gVFReplaying -> straight to the original) and plays
 // our own exit.
 - (BOOL)_dismissSwitcherNoninteractivelyToAppLayout:(id)layout dismissFloatingSwitcher:(BOOL)floating animated:(BOOL)animated {
+    VFLog(@"HOOK dismissToApp: homeSeq=%lu anim=%d replaying=%d exiting=%d native=%d clearing=%d canExit=%d", (unsigned long)gVFHomeSeq, animated, gVFReplaying, gVFExiting, gVFInNativeToApp, gClearing, VFSwitcherCanExit());
     if (gVFReplaying) return %orig(layout, floating, animated);
     if (gEnabled && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
         BOOL fromCardTap = (gVFPendingOpenIndex >= 0 &&
@@ -2489,7 +2937,11 @@ static void VFEnsureTapRecognizers(UIView *host) {
             } else {
                 // Opened from Home / anywhere else: app->home style shrink + fade
                 // on a frozen frame until the switcher is completely gone.
-                if (VFPlayHomeZoomOutDismiss(self, VFExitTriggerToApp, layout, floating)) return YES;
+                VFLog(@"VFPlayHome: 4.40 center collapse exit (toApp home)");
+                if (VFCollapseExitAndDismiss(self)) return YES;
+                gVFNativeHomeExit = YES;
+                gSpoofPadIdiom = YES;
+                return %orig(layout, floating, NO);
             }
         }
 
@@ -2547,6 +2999,8 @@ static void VFEnsureTapRecognizers(UIView *host) {
 }
 
 - (void)dismissMainSwitcherNoninteractivelyAnimated:(BOOL)animated {
+    VFLog(@"HOOK dismissMain: homeSeq=%lu anim=%d replaying=%d exiting=%d native=%d clearing=%d canExit=%d", (unsigned long)gVFHomeSeq, animated, gVFReplaying, gVFExiting, gVFInNativeToApp, gClearing, VFSwitcherCanExit());
+    if (!gVFReplaying && gVFExiting) { VFLog(@"HOOK dismissMain: swallowed while exit overlay running"); return; }
     if (!gVFReplaying && gEnabled) {
         if (!gClearing && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
             // 4.15.0:
@@ -2559,8 +3013,14 @@ static void VFEnsureTapRecognizers(UIView *host) {
                 VFOpenCardAtIndex(curIdx);
                 return;
             }
-            if (VFPlayHomeZoomOutDismiss(self, VFExitTriggerMain, nil, NO)) return;
+            VFLog(@"VFPlayHome: 4.40 center collapse exit (dismissMain home)");
+            if (VFCollapseExitAndDismiss(self)) return;
+            gVFNativeHomeExit = YES;
+            gSpoofPadIdiom = YES;
+            %orig(NO);
+            return;
         }
+        VFLog(@"HOOK dismissMain: fallback instant cleanup exiting=%d win=%p sheet=%p", gVFExiting, gVFExitWindow, gVFExitSheet);
         if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
         gVFInNativeToApp = NO;
         gVFNativeTransEnded = NO;
@@ -2572,11 +3032,18 @@ static void VFEnsureTapRecognizers(UIView *host) {
 }
 
 - (void)dismissAllSwitchersNoninteractivelyAnimated:(BOOL)animated {
+    VFLog(@"HOOK dismissAll: homeSeq=%lu anim=%d replaying=%d exiting=%d native=%d clearing=%d canExit=%d", (unsigned long)gVFHomeSeq, animated, gVFReplaying, gVFExiting, gVFInNativeToApp, gClearing, VFSwitcherCanExit());
+    if (!gVFReplaying && gVFExiting) { VFLog(@"HOOK dismissAll: swallowed while exit overlay running"); return; }
     if (!gVFReplaying && gEnabled) {
         if (!gClearing && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
             NSInteger curIdx = VFCurrentAppLayoutIndex();
             if (curIdx >= 0) { VFOpenCardAtIndex(curIdx); return; }
-            if (VFPlayHomeZoomOutDismiss(self, VFExitTriggerAll, nil, NO)) return;
+            VFLog(@"VFPlayHome: 4.40 center collapse exit (dismissAll home)");
+            if (VFCollapseExitAndDismiss(self)) return;
+            gVFNativeHomeExit = YES;
+            gSpoofPadIdiom = YES;
+            %orig(NO);
+            return;
         }
         if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
         gVFInNativeToApp = NO;
@@ -2588,12 +3055,45 @@ static void VFEnsureTapRecognizers(UIView *host) {
     %orig(gEnabled ? NO : animated);
 }
 
+// 4.45: SE3 Home button toggles the main switcher directly through this method;
+// it bypasses dismissMain/dismissAll/dismissToApp completely. Intercept only when the
+// switcher is visible and we are closing it from Home.
+- (void)toggleMainSwitcherNoninteractivelyWithSource:(long long)source animated:(BOOL)animated windowScene:(id)windowScene {
+    id sid = (id)self;
+    BOOL vis = NO;
+    SEL vs = NSSelectorFromString(@"isMainSwitcherVisible");
+    if ([sid respondsToSelector:vs]) vis = ((BOOL (*)(id, SEL))objc_msgSend)(sid, vs);
+    NSInteger curIdx = VFCurrentAppLayoutIndex();
+    VFLog(@"HOOK toggleMain: homeSeq=%lu source=%lld anim=%d vis=%d canExit=%d curIdx=%ld exiting=%d replaying=%d",
+          (unsigned long)gVFHomeSeq, source, animated, vis, VFSwitcherCanExit(), (long)curIdx, gVFExiting, gVFReplaying);
+    if (gVFReplaying) { %orig; return; }
+    if (gEnabled && gVFExiting) {
+        // 4.46: repeated Home while our collapse animation is running must not start
+        // SpringBoard's own toggle/dismiss transition in parallel.
+        VFLog(@"HOOK toggleMain: swallowed during exit animation");
+        return;
+    }
+    if (gEnabled && vis && !gVFInNativeToApp && !gClearing && VFSwitcherCanExit()) {
+        if (curIdx >= 0) { VFOpenCardAtIndex(curIdx); return; }
+        if (VFCollapseExitAndDismiss(self)) return;
+    }
+    %orig;
+}
+- (void)_toggleSwitcherTransitionValidatorAnimated:(BOOL)animated windowScene:(id)windowScene {
+    VFLog(@"HOOK toggleValidator: homeSeq=%lu anim=%d exiting=%d replaying=%d", (unsigned long)gVFHomeSeq, animated, gVFExiting, gVFReplaying);
+    if (!gVFReplaying && gEnabled && gVFExiting) {
+        VFLog(@"HOOK toggleValidator: swallowed during exit animation");
+        return;
+    }
+    %orig;
+}
 - (void)_loadContentViewControllerIfNecessaryForWindowScene:(id)windowScene {
     if (!gEnabled) {
         %orig(windowScene);
         return;
     }
     VFLoadPrefs();
+    VFLog(@"HOOK loadContent: scene=%p exiting=%d win=%p sheet=%p", windowScene, gVFExiting, gVFExitWindow, gVFExitSheet);
     // _loadContent runs ONLY on a genuine open (a phantom re-presentation never reloads
     // the content view), so clear any still-fading exit overlay here.
     if (gVFExiting) VFFinishExitOverlay();
@@ -2606,9 +3106,32 @@ static void VFEnsureTapRecognizers(UIView *host) {
 
 %end
 
+
+#if VFLOW_LOGGING
+static void VFDumpMethods(const char *clsName, const char *filter1, const char *filter2) {
+    Class c = objc_getClass(clsName);
+    if (!c) { VFLog(@"METH %s MISSING", clsName); return; }
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *nm = sel_getName(method_getName(ms[i]));
+        BOOL hit = (filter1 && strstr(nm, filter1)) || (filter2 && strstr(nm, filter2));
+        if (hit) VFLog(@"METH %s %s", clsName, nm);
+    }
+    free(ms);
+}
+#endif
 %ctor {
     @autoreleasepool {
         VFLoadPrefs();
-        
+#if VFLOW_LOGGING
+        VFLog(@"==== VFlow 4.50.0 loaded pid=%d ====", (int)getpid());
+        VFDumpMethods("SBHomeHardwareButton", "ome", "ress");
+        VFDumpMethods("SBHomeHardwareButtonGestureRecognizerConfiguration", "ome", "ress");
+        VFDumpMethods("SBUIController", "ome", "enu");
+        VFDumpMethods("SBMainWorkspace", "ome", "witcher");
+        VFDumpMethods("SBMainSwitcherControllerCoordinator", "ismiss", "witcher");
+        VFDumpMethods("SBFluidSwitcherViewController", "ismiss", "ppear");
+#endif
     }
 }

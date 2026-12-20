@@ -1,6 +1,6 @@
 Package: com.vflow.tweak
 Name: 双排后台
-Version: 4.16.0
+Version: 4.50.0
 Architecture: iphoneos-arm64e
 Description: 让 iPhone 的多任务后台显示为双列网格（类似 iPad 调度中心）：卡片按原比例排列，上下滑动浏览，左右滑动删除卡片，底部一键清空后台，右上角实时显示内存。点击卡片使用系统原生放大动画进入 App；点空白或 Home 键时，在 App 内返回当前 App（原生卡片放大动画），在桌面时以回到桌面的缩小淡出动画消失。支持 iOS 15.0–17.3.1，提供 RootHide（arm64e）与 Rootless（arm64）两个版本。
 Maintainer: 大飞鱼
