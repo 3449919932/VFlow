@@ -23,6 +23,18 @@
 - Rootless / arm64：`com.vflow.tweak_5.0_iphoneos-arm64.deb`
 - 源码包：`VFlow-5.0-source.zip`
 
+## 源码结构
+
+- `Tweak.x`：模块引用、Logos hook 装配、`%ctor`
+- `VFCommon.inc`：公共状态、跨模块函数契约、滚动冻结清理
+- `VFPan.inc`：截图与拖拽浮层
+- `VFGeometry.inc`：双列网格布局纯计算
+- `VFCard.inc`：卡片命中 / 打开 / 删除
+- `VFGestures.inc`：手势代理
+- `VFHUD.inc`：偏好、内存文字、齿轮设置、✕ 清后台
+- `VFModifiers.inc`：SwitcherModifier 几何适配
+- `ARCHITECTURE.md`：模块职责与修改约定
+
 ## 源码构建
 
 需要 Theos，`THEOS` 默认 `/Users/macos/theos`：
