@@ -11,7 +11,7 @@
 - 点击卡片：使用系统原生「卡片放大到 App」动画
 - 桌面按 Home 退出后台：卡片向屏幕中心收拢并淡出，退出期间连续按 Home 不会触发系统原生过渡
 - 适配 iOS 15.0 – 17.3.1，Dopamine RootHide（arm64e）与 Rootless（arm64）双版本
-- 公开版已关闭诊断日志；需要排查时可使用 Releases 中的 `VFlow-4.46.0-source.zip`（带日志定稿源码）自行开启
+- 已移除诊断日志代码
 
 ## 安装
 
@@ -19,9 +19,9 @@
 
 方式二：在 Releases 下载 deb：
 
-- RootHide / arm64e：`com.vflow.tweak_4.50.0_iphoneos-arm64e.deb`
-- Rootless / arm64：`com.vflow.tweak_4.50.0_iphoneos-arm64.deb`
-- 定稿前的带日志源码包：`VFlow-4.46.0-source.zip`
+- RootHide / arm64e：`com.vflow.tweak_5.0_iphoneos-arm64e.deb`
+- Rootless / arm64：`com.vflow.tweak_5.0_iphoneos-arm64.deb`
+- 源码包：`VFlow-5.0-source.zip`
 
 ## 源码构建
 

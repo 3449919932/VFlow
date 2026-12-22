@@ -1,131 +1,50 @@
 //
-//  VFlow 4.15.0 — 双排后台 (2-column grid app switcher for iPhone)
-//  iOS 16.1 / iPhone SE 3 (375x667) / Dopamine rootHide + Rootless
+//  VFlow 5.0 — 双列竖向连续最近任务 (iPhone / iOS 16.1)
+//  RootHide + Rootless
 //
-//  Layout: SpringBoard's own iPad-style grid switcher (switcherStyle 2, Pad idiom)
-//  with a 2-column vertical continuous grid computed from one layout function.
+//  在原生 iPad 混合网格 (switcherStyle 2 + Pad idiom) 基础上：
+//    * 两列竖向连续滚动的卡片几何（SBMixedGridSwitcherModifier 统一计算）
+//    * 卡片不可上下拖 / 不可上滑杀后台；左右横滑删除
+//    * 底部居中纯圆 ✕ 一键清后台并自动退出（宿主 = SBAppSwitcherScrollView.superview）
+//    * 保留 SpringBoard 原生打开/退场动画
 //
-//  4.6.0 — "silky" app-open: no pop, no flash, one continuous hand-off.
-//            * 4.5's critically-damped spring settled most of the zoom in the first
-//              few frames ("pops big"), then a short 0.16s dissolve revealed the app
-//              while it was still launching ("flash, then the app opens").
-//            * now the card zoom uses a smooth S-curve (cubic bezier 0.3,0,0.2,1) over
-//              0.52s: gradual acceleration, long gentle deceleration, zero overshoot.
-//            * the hand-off to the live app is a LONG 0.28s cross-fade that starts at
-//              0.44s — after the app underneath has finished rendering — so there is
-//              no flash and no second "app opens" stage. One continuous motion.
-//            * retreat (blank/Home/clear) uses the same S-curve for a consistent feel.
-//
-//  4.5.0 — reliable exits + critically-damped (zero-overshoot) iOS-style motion:
-//            * 4.4's "let SpringBoard animate natively" approach HANGS with the rewritten
-//              grid geometry (native animated transition never completes -> switcher
-//              stuck). Restored the proven engine: synchronous NON-animated native
-//              teardown under a frozen snapshot, overlay plays the visible motion.
-//            * card tap -> app: the cropped card zooms from its grid rect to full screen
-//              with a critically damped spring (damping 1.0 = no bounce, no velocity
-//              kick, monotonic settle like UIKit's own app-open), corner radius melts
-//              to 0 in the SAME animation, then dissolves into the live app.
-//            * blank / Home / clear-all: one critically damped scale-to-0.92 + fade.
-//            * coordinator fallthrough now forces animated:NO whenever VFlow is on,
-//              so even if the overlay engine cannot run the dismiss still completes.
-//              The switcher can never get stuck open again.
-//
-//  4.3.0 — completely bounce-free transitions:
-//            * all exit springs removed; every movement uses a single smooth ease-in-out
-//              curve with no overshoot and no initial velocity kick.
-//            * card tap -> app: one continuous transform zooms and recentres the tapped
-//              card to the screen. Its corner radius is NOT animated separately (4.2's
-//              frame + corner-to-zero animation looked like a rounded card pausing and
-//              then stretching). The enlarged card cross-dissolves into the live app.
-//            * blank tap / Home / clear-all: one combined 0.34s scale-to-0.90 + fade,
-//              replacing the spring retreat that visibly bounced.
-//
-//  4.2.0 — iOS-native-feeling exit animations (keeps 4.0.1 proportions + 4.1 white xmark):
-//            * card tap -> app: native "zoom from card". The tapped card is cropped
-//              from the snapshot and springs from its grid rect to full screen while
-//              the rest of the switcher fades, then dissolves into the live app.
-//            * blank tap / Home / clear-all -> home: native "retreat". The whole
-//              frozen frame springs down to 0.88 around its center while easing out,
-//              revealing the Home Screen behind.
-//            * layout back to 4.0.1 proportions (scale 0.392 / margins 27.5 / gutter 26 /
-//              top 74 / bottom 90 / row gap 30 / cornerRadius 16).
-//            * fixed: HUD debug UITextView was being caught by the switcher scroll-view
-//              configurator (it lives under the switcher host view).
-//
-//  4.1.0 — Xiaomi HyperOS "waterfall" recents look (superseded):
-//            * larger cards (168.5pt on SE3, ~45% screen width), 13pt outer margins,
-//              12pt center gutter -> two big cards almost edge-to-edge
-//            * rows flow under the status bar / bottom edge (topInset 56, bottomInset 8,
-//              row gap 12) so the next row peeks in at the bottom like a waterfall
-//            * softer card corners (visible ~17pt, cornerRadius 38 pre-scale)
-//            * clear-all button restyled: white circle + dark xmark, 40pt, floating
-//              over the bottom row (Xiaomi style)
-//
-//  4.0.1 — card-tap -> app exit is a pure 0.20s cross-fade (no zoom on the outgoing
-//          frozen frame, which caused a visible jolt right after tapping a card).
-//
-//  4.0.0 — unified exit engine + natural swipe overlay
-//    * Every dismissal (blank tap, Home button, card tap, clear-all, system dismiss)
-//      goes through ONE engine: freeze the current switcher frame in a screenshot
-//      overlay window -> tear the switcher down synchronously with the native
-//      NON-animated dismiss (so SpringBoard's fly-to-icon transition never runs on
-//      our custom frames and cannot strand a card) -> animate the frozen frame
-//      (zoom-out+fade to Home / zoom-in+fade to the opened app).
-//      The switcher's own views are NEVER left modified (no alpha=0 / transform /
-//      hidden residue), so the next open is always pristine: no grey screen, no
-//      flash, no leftover card.
-//    * Our tap recognizers live on the switcher view AND its window so blank areas
-//      between cards always reach us; native tap recognizers inside the switcher
-//      are disabled so there is exactly one tap authority.
-//    * Swipe-to-delete overlay is a rounded, shadowed card (not a raw rectangle
-//      cutting the card and the app name out of the wallpaper); the icon/name header
-//      hides while the card is lifted and returns on cancel.
-//
-//  Hooks summary:
-//    SBAppSwitcherSettings.switcherStyle -> 2 (native iPad grid switcher)
-//    SBAppSwitcherSettings scales/spacings -> tuned for 2 columns
-//    UIDevice.userInterfaceIdiom -> Pad while the switcher content loads
-//    SBFluidSwitcherViewController.isDevicePad -> YES
-//    SBMixedGridSwitcherModifier geometry -> 2-column vertical grid
-//    UIScrollView -> vertical only, contentSize = grid height
-//    SBMainSwitcherControllerCoordinator -> unified exit engine
-//
-
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
 #import <mach/vm_statistics.h>
 #import <sys/sysctl.h>
+
+// 4.55.7: test build — hand ALL switcher exit paths back to SpringBoard native.
 #import <stdio.h>
-#import <stdarg.h>
 #import <math.h>
 #import <unistd.h>
 
-static NSString *const kVFPrefsPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.plist";
 #pragma mark - State
 
 static BOOL gEnabled = YES;
-static BOOL gShowMemory = YES;
-static BOOL gShowClear = YES;
+// nativegrid1: follow the proven iOS16 iPadSwitcher-Revived path. Let SpringBoard own
+// grid geometry, scrolling, gestures, kill and home/app transitions. VFlow's custom
+// interaction engine stays compiled but is gated off for this isolation build.
+static BOOL gVFNativeGrid = YES;
+// vgrid1: keep nativegrid1 interaction engine bypassed, enable vertical geometry/scroll only.
+static BOOL gVFVerticalGrid = YES;
 static BOOL gSpoofPadIdiom = NO;
 static BOOL gClearing = NO;
-static BOOL gVFExiting = NO;        // exit engine in flight (overlay showing / fading)
+static BOOL gVFExiting = NO;
 
 static NSUInteger gVFCachedCount = 0;
 static CGFloat gVFNativeScale = 0.392;    // 147pt cards on a 375pt screen (original proportion)
 static CGFloat gVFLastGridOffsetY = 0.0;
+static CGFloat gVFSafeTopInset = 0.0;   // 4.54: real top safe area (Dynamic Island ~59pt, SE3 20pt)
+static BOOL gVFSafeTopInsetLocked = NO; // 4.55: freeze once per switcher session (no layout jitter)
 static BOOL gVFHasGridOffset = NO;
 
-static double gLastDisappearTime = 0.0;
 static double gVFLastPanEnd = 0.0;
-static double gVFLastTapHandled = 0.0;
-static double gVFLastDragLockPass = 0.0;
 
 static NSInteger cardStyle = 2;
-static NSInteger gVFPendingOpenIndex = -1;   // set by VFOpenCardAtIndex, consumed by the exit engine
-static double gVFPendingOpenStamp = 0.0;
 static double cornerRadius = 16.0;       // pre-scale (native card radius)
 static double vertSpacingPort = 50.0;
 static double horizSpacingPort = 50.0;
@@ -138,6 +57,7 @@ static __weak UIView *gVFHostView = nil;
 // Horizontal swipe-to-delete state (window-coordinate screenshot overlay).
 static BOOL gVFPanActive = NO;
 static NSInteger gVFPanIdx = -1;
+static UIView *gVFPanTargetCard = nil;        // vgrid11: card captured by host-level pan
 static int gVFPanMode = 0;              // 0=undecided, 1=delete(horizontal), 2=scroll(vertical)
 static UIView *gVFPanCard = nil;        // real card container hidden during drag
 static CGFloat gVFPanCardAlpha = 1.0;
@@ -154,29 +74,54 @@ static CGFloat gVFPanReturnAlpha = 1.0;
 static UIView *gVFPanReturnHeader = nil;
 static CGFloat gVFPanReturnHeaderAlpha = 1.0;
 
-static BOOL VFIsHUDView(UIView *v);
 static BOOL VFViewIsInCard(UIView *v, UIView *stop);
 static BOOL VFAuthSwitcherVisible(UIView *host);
-static void VFFinishExitOverlay(void);
-static void VFRestoreDeferredViews(void);
-static NSUInteger gVFHomeSeq = 0;
-// 4.50 release: diagnostic logging is compiled out of public builds.
-// Set VFLOW_LOGGING=1 (or -DVFLOW_LOGGING=1) to restore VFlow.log output.
-#ifndef VFLOW_LOGGING
-#define VFLOW_LOGGING 0
-#endif
-#if VFLOW_LOGGING
-static void VFLogImpl(NSString *fmt, ...);
-#define VFLog(...) VFLogImpl(__VA_ARGS__)
-static void VFLogStack(NSString *tag, NSUInteger maxFrames) {
-    NSArray *st = [NSThread callStackSymbols];
-    for (NSUInteger i = 1; i < st.count && i <= maxFrames; i++) VFLog(@"%@ %@", tag, st[i]);
+static UIView *VFCardContainerAtPoint(UIView *host, CGPoint p);
+static void VFEnsureHostCardPan(UIView *host);
+static void VFLockSingleCard(UIView *card);
+// vgrid17: single bottom-centre ✕ clear-all button (no gear, no memory text).
+// vgrid18: lifecycle-safe hide (the switcher VC's view lifecycle doesn't fire on native
+// card->app dismiss, so the ✕ used to stay floating above the opened app).
+static NSString *const kVFPrefsPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.plist";
+static BOOL gShowMemory = NO;   // 右上角内存文字（默认关）
+static BOOL gShowClear = YES;   // 底部 ✕ 清空按钮（默认开）
+static UIButton *gVFClearButton = nil;
+static UILabel *gVFMemoryLabel = nil;
+static UIButton *gVFGearButton = nil;
+static UIView *gVFSettingsView = nil;
+static UISwitch *gVFMemorySwitch = nil;
+static UISwitch *gVFClearSwitch = nil;
+static UILabel *gVFHintLabel = nil;
+static BOOL gVFSettingsShown = NO;
+static __weak UIView *gVFClearAnchorWeak = nil;
+static BOOL gVFClearDismissed = NO;
+// vgrid24: explicit presentation state. Phantom viewDidAppear (SpringBoard re-delivering
+// it while an app/home is on screen) is NOT preceded by a switcher gesture / toggle,
+// whereas every genuine switcher open is (log: GEST begin -> appear within ~10ms).
+static BOOL gVFClearPresented = NO;
+static double gVFClearGestureStamp = 0;
+static double gVFClearExplicitOpenStamp = 0;
+// vgrid25: QuitAll/CloseAll GitHub pattern — SBAppSwitcherScrollView's system
+// setScrollEnabled:NO/YES is SpringBoard saying "switcher leaving / present".
+// Guard our own internal writes so they never fake a switcher transition.
+static int gVFClearOwnScrollWrite = 0;
+static int gVFClearLastSystemScrollEnabled = 1;
+static void VFClearOwnSetScrollEnabled(UIScrollView *sv, BOOL en) {
+    if (!sv) return;
+    gVFClearOwnScrollWrite++;
+    sv.scrollEnabled = en;
+    gVFClearOwnScrollWrite--;
 }
-#else
-#define VFLog(...) ((void)0)
-#define VFLogStack(...) ((void)0)
-#endif
-
+static void VFClearAllApps(void);
+static void VFHideHUD(void);
+static void VFClearHideForLeave(void);
+static void VFLayoutHUD(UIView *host);
+static UIView *VFClearAnchorView(UIView *root);
+static BOOL VFClearSwitcherOnScreen(UIView *root);
+static void VFClearSyncVisibility(UIView *root, NSString *why);
+static BOOL VFPointInHUD(UIView *root, CGPoint p);
+static void VFSavePrefs(void);
+static NSString *VFMemoryString(void);
 #pragma mark - Pan scroll freeze / pan state cleanup
 
 static void VFRestorePanScroll(void) {
@@ -185,7 +130,7 @@ static void VFRestorePanScroll(void) {
         for (NSUInteger i = 0; i < n; i++) {
             UIScrollView *sv = gVFPanScrolls[i];
             BOOL was = [gVFPanScrollWasEnabled[i] boolValue];
-            sv.scrollEnabled = was;
+            VFClearOwnSetScrollEnabled(sv, was);
             sv.panGestureRecognizer.enabled = YES;
         }
         gVFPanScrolls = nil;
@@ -199,7 +144,7 @@ static void VFFreezePanScrolls(void) {
     NSUInteger n = gVFPanScrolls.count;
     for (NSUInteger i = 0; i < n; i++) {
         UIScrollView *sv = gVFPanScrolls[i];
-        sv.scrollEnabled = NO;
+        VFClearOwnSetScrollEnabled(sv, NO);
         sv.panGestureRecognizer.enabled = NO;
         CGPoint s = [gVFPanScrollStarts[i] CGPointValue];
         CGPoint co = sv.contentOffset;
@@ -236,6 +181,7 @@ static void VFFinishPanReturn(void) {
 
 // Clear all drag state, remove the overlay and unhide the real card. Safe to repeat.
 static void VFCancelPanOverlay(void) {
+    gVFPanTargetCard = nil;
     VFFinishPanReturn();
     VFRestorePanScroll();
     if (gVFPanOverlay) { [gVFPanOverlay removeFromSuperview]; gVFPanOverlay = nil; }
@@ -350,7 +296,6 @@ static UIView *VFFindHeaderForCard(UIView *card, UIWindow *win) {
     int visited = 0;
     while (stack.count > 0 && visited < 1500) {
         UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
-        if (VFIsHUDView(v)) continue;
         NSString *cn = NSStringFromClass([v class]);
         if ([cn containsString:@"ItemContainerHeaderView"]) {
             CGRect r = [v convertRect:v.bounds toView:win];
@@ -420,7 +365,19 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
 
     CGFloat scale = win.screen ? win.screen.scale : [UIScreen mainScreen].scale;
     if (scale < 1.0) scale = 1.0;
+    // vgrid10: rapid consecutive deletes can leave a previous card overlay flying
+    // over the window; hide those exit overlays while taking this card's screenshot
+    // so they never get baked into the new overlay.
+    NSMutableArray *hiddenExits = nil;
+    for (UIView *sv in win.subviews) {
+        if (objc_getAssociatedObject(sv, "VFlowExitOverlay") && !sv.hidden) {
+            if (!hiddenExits) hiddenExits = [NSMutableArray array];
+            [hiddenExits addObject:sv];
+            sv.hidden = YES;
+        }
+    }
     UIImage *full = VFCaptureWindowImage(win);
+    for (UIView *sv in hiddenExits) sv.hidden = NO;
     if (!full || !full.CGImage) return nil;
 
     UIImageView *cardView = VFCropImageView(full, rect, rect, scale);
@@ -443,22 +400,16 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
     return container;
 }
 
-#pragma mark - Preferences
-
 static void VFLoadPrefs(void) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kVFPrefsPath];
     if (![d isKindOfClass:[NSDictionary class]]) d = nil;
-    // The dual-column layout is always on; there is no horizontal fallback switch.
-    gEnabled = YES;
-    gShowMemory = d[@"showMemory"] ? [d[@"showMemory"] boolValue] : YES;
+    gEnabled = YES;   // the dual-column layout is always on
+    gShowMemory = d[@"showMemory"] ? [d[@"showMemory"] boolValue] : NO;
     gShowClear = d[@"showClear"] ? [d[@"showClear"] boolValue] : YES;
 }
 
 static void VFSavePrefs(void) {
-    NSDictionary *d = @{
-        @"showMemory": @(gShowMemory),
-        @"showClear": @(gShowClear)
-    };
+    NSDictionary *d = @{ @"showMemory": @(gShowMemory), @"showClear": @(gShowClear) };
     [d writeToFile:kVFPrefsPath atomically:YES];
 }
 
@@ -483,8 +434,6 @@ static NSString *VFMemoryString(void) {
     return [NSString stringWithFormat:@"%.1f G 可用 | %.1f G",
             (double)available / 1073741824.0, (double)total / 1073741824.0];
 }
-
-#pragma mark - Coordinator helpers
 
 static id VFCoordinator(void) {
     Class cls = NSClassFromString(@"SBMainSwitcherControllerCoordinator");
@@ -567,6 +516,25 @@ static NSUInteger VFRecentAppCount(void) {
     return [layouts isKindOfClass:[NSArray class]] ? layouts.count : 0;
 }
 
+static void VFCaptureSafeTopInset(UIView *host) {
+    if (!host || gVFSafeTopInsetLocked) return;
+    CGFloat st = 0.0;
+    if (@available(iOS 11.0, *)) {
+        st = host.safeAreaInsets.top;
+        if (host.window && host.window.safeAreaInsets.top > st) st = host.window.safeAreaInsets.top;
+    }
+    if (st > 0.5 && st < 120.0) {
+        gVFSafeTopInset = st;
+        gVFSafeTopInsetLocked = YES;
+    }
+}
+
+static CGFloat VFCurrentSafeTopInset(void) {
+    // 4.55: never consult keyWindow here — it flips between app/switcher windows
+    // while scrolling and made topInset jump up and down (visible card wobble).
+    return gVFSafeTopInset;
+}
+
 static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, CGFloat scale) {
     VFLayout L;
     memset(&L, 0, sizeof(L));
@@ -589,9 +557,13 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
         L.gapX = 14.0;
         L.marginX = (b.size.width - 2.0 * L.cellW - L.gapX) * 0.5;
     }
-    L.gapY = 30.0;
-    L.topInset = 74.0;
-    L.bottomInset = 90.0;
+    L.gapY = 20.0;   // vgrid1: MIUI-style compact vertical row gap
+    // 4.54: 74pt was tuned on 20pt status bar (SE3). Dynamic Island devices have
+    // ~59pt top safe area; add the difference so the first row clears the island.
+    CGFloat st = VFCurrentSafeTopInset();
+    CGFloat extraTop = (st > 20.5) ? (st - 20.0) : 0.0;
+    L.topInset = 54.0 + extraTop;   // vgrid1: fits 2 rows on 375x667 like nativegrid1
+    L.bottomInset = 18.0;
     L.headerH = nativeHeader;
     if (!(L.headerH > 16.0) || L.headerH > 40.0) L.headerH = 26.0;
     L.rowPitch = L.headerH + L.cellH + L.gapY;
@@ -625,16 +597,6 @@ static CGRect VFCardFrame(VFLayout L, NSUInteger index, CGFloat scrollY) {
 
 #pragma mark - Card hit-testing / open / kill helpers
 
-static BOOL VFViewIsVisibleInHierarchy(UIView *v) {
-    if (!v || v.hidden || v.alpha < 0.02) return NO;
-    UIView *p = v;
-    while (p) {
-        if (p.hidden || p.alpha < 0.02) return NO;
-        p = p.superview;
-    }
-    return YES;
-}
-
 static BOOL VFIsCardContainerClass(NSString *cn) {
     if (!cn) return NO;
     if ([cn containsString:@"Header"] || [cn containsString:@"Icon"]) return NO;
@@ -648,15 +610,6 @@ static BOOL VFViewIsInCard(UIView *v, UIView *stop) {
     while (a && hops < 16) {
         if (VFIsCardContainerClass(NSStringFromClass([a class]))) return YES;
         if (a == stop) break;
-        a = a.superview; hops++;
-    }
-    return NO;
-}
-
-static BOOL VFIsHUDView(UIView *v) {
-    UIView *a = v; int hops = 0;
-    while (a && hops < 8) {
-        if (objc_getAssociatedObject(a, "VFlowHUD")) return YES;
         a = a.superview; hops++;
     }
     return NO;
@@ -704,14 +657,13 @@ static NSInteger VFCardIndexForView(UIView *card, UIView *host) {
 // Strict card-at-point lookup: the point must be inside a real visible card container.
 // Blank space (including the gaps between cards and the header band above a card)
 // returns -1 -> blank tap -> return to Home.
-static NSInteger VFCardIndexAtTapPoint(UIView *host, CGPoint p) {
-    if (!host) return -1;
+static UIView *VFCardContainerAtPoint(UIView *host, CGPoint p) {
+    if (!host) return nil;
     UIView *hitCard = nil;
     NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
     int visited = 0;
     while (stack.count > 0 && visited < 1500) {
         UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
-        if (VFIsHUDView(v)) continue;
         NSString *cn = NSStringFromClass([v class]);
         if (VFIsCardContainerClass(cn) && !v.hidden && v.alpha > 0.05) {
             CGRect r = [v convertRect:v.bounds toView:host];
@@ -723,31 +675,9 @@ static NSInteger VFCardIndexAtTapPoint(UIView *host, CGPoint p) {
         }
         for (UIView *sub in v.subviews) [stack addObject:sub];
     }
-    if (!hitCard) return -1;
-    return VFCardIndexForView(hitCard, host);
+    return hitCard;
 }
 
-// YES when at least one real card container is visibly on screen right now.
-static BOOL VFHasVisibleCard(UIView *root) {
-    if (!root) return NO;
-    UIWindow *win = root.window;
-    if (!win || win.hidden || win.alpha < 0.05) return NO;
-    CGRect ref = win.bounds;
-    NSMutableArray *st = [NSMutableArray arrayWithObject:root];
-    int visited = 0;
-    while (st.count > 0 && visited < 700) {
-        UIView *v = st.lastObject; [st removeLastObject]; visited++;
-        NSString *cn = NSStringFromClass([v class]);
-        if ([cn containsString:@"ItemContainer"] && ![cn containsString:@"Header"] && ![cn containsString:@"Icon"] &&
-            VFViewIsVisibleInHierarchy(v)) {
-            CGRect r = [v convertRect:v.bounds toView:win];
-            CGRect clip = CGRectIntersection(r, ref);
-            if (!CGRectIsNull(clip) && clip.size.width >= 40.0 && clip.size.height >= 60.0) return YES;
-        }
-        for (UIView *sub in v.subviews) [st addObject:sub];
-    }
-    return NO;
-}
 
 // Opens the app for the given card index through the coordinator's switcher->app
 // selector. Our coordinator hook intercepts it and runs the unified exit engine.
@@ -769,15 +699,13 @@ static void VFOpenCardAtIndex(NSInteger idx) {
         return;
     }
     
-    gVFPendingOpenIndex = idx;
-    gVFPendingOpenStamp = CFAbsoluteTimeGetCurrent();
+    // vgrid18: leaving the switcher into an app — the ✕ must go with the switcher.
+    VFClearHideForLeave();
     @try {
         ((void (*)(id, SEL, id, BOOL, BOOL))objc_msgSend)(coord, ds, layout, NO, YES);
     } @catch (NSException *e) {
         
     }
-    // If the exit engine did not consume it (e.g. fell through to the native dismiss), drop it.
-    if (gVFPendingOpenIndex == idx) gVFPendingOpenIndex = -1;
 }
 
 // ---- 4.15.0: contextual dismiss (opened from an app -> zoom its card to the app;
@@ -785,31 +713,6 @@ static void VFOpenCardAtIndex(NSInteger idx) {
 
 // Bundle id of the app currently sitting behind the switcher, or nil when the
 // switcher was opened from the Home screen / SpringBoard itself.
-static NSString *VFCurrentAppBundleID(void) {
-    @try {
-        Class sbCls = NSClassFromString(@"SpringBoard");
-        id sbApp = sbCls ? ((id (*)(id, SEL))objc_msgSend)(sbCls, NSSelectorFromString(@"sharedApplication")) : nil;
-        if (!sbApp) sbApp = [UIApplication sharedApplication];
-        SEL fm = NSSelectorFromString(@"_accessibilityFrontMostApplication");
-        if (sbApp && [sbApp respondsToSelector:fm]) {
-            id front = ((id (*)(id, SEL))objc_msgSend)(sbApp, fm);
-            if (front && front != sbApp) {
-                NSString *bid = nil;
-                @try {
-                    if ([front respondsToSelector:@selector(bundleIdentifier)])
-                        bid = ((id (*)(id, SEL))objc_msgSend)(front, @selector(bundleIdentifier));
-                } @catch (NSException *e) {}
-                if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
-                    @try { id v = [front valueForKey:@"bundleIdentifier"]; if ([v isKindOfClass:[NSString class]]) bid = v; } @catch (NSException *e) {}
-                }
-                if ([bid isKindOfClass:[NSString class]] && bid.length > 0 &&
-                    ![bid isEqualToString:@"com.apple.springboard"])
-                    return bid;
-            }
-        }
-    } @catch (NSException *e) {}
-    return nil;
-}
 
 static NSString *VFDisplayItemBundleID(id it) {
     if (!it) return nil;
@@ -856,37 +759,18 @@ static NSString *VFLayoutBundleID(id layout) {
 
 // Index of the current (frontmost) app's card in recentAppLayouts, or -1 when
 // the switcher is over Home (or the app cannot be matched).
-static NSInteger VFCurrentAppLayoutIndex(void) {
-    NSString *bid = VFCurrentAppBundleID();
-    if (!bid) return -1;
-    id coord = VFCoordinator();
-    if (!coord) return -1;
-    NSArray *layouts = nil;
-    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
-    if ([coord respondsToSelector:rsel]) {
-        id l = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
-        if ([l isKindOfClass:[NSArray class]]) layouts = l;
-    }
-    if (![layouts isKindOfClass:[NSArray class]] || layouts.count == 0) return -1;
-    for (NSUInteger i = 0; i < layouts.count; i++) {
-        NSString *lb = VFLayoutBundleID(layouts[i]);
-        if (lb && [lb isEqualToString:bid]) return (NSInteger)i;
-    }
-    // bundle-id lookup failed somewhere: when opened inside an app the current
-    // app is the most recent card.
-    return 0;
-}
 
-// Delete the card at idx through SpringBoard's own coordinator API (native removal
-// animation + native relayout of the remaining cards).
-static void VFKillCardAtIndex(NSInteger idx) {
-    if (idx < 0) return;
+// Display item / layout deletion helpers. We capture the display item at swipe
+// commit time so a delayed deletion (after the slide-out animation) never deletes
+// the wrong card if SpringBoard shifts indices in between.
+static id VFCardDisplayItemAtIndex(NSInteger idx) {
+    if (idx < 0) return nil;
     id coord = VFCoordinator();
-    if (!coord) return;
+    if (!coord) return nil;
     SEL rsel = NSSelectorFromString(@"recentAppLayouts");
-    if (![coord respondsToSelector:rsel]) return;
+    if (![coord respondsToSelector:rsel]) return nil;
     NSArray *layouts = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
-    if (![layouts isKindOfClass:[NSArray class]] || (NSUInteger)idx >= layouts.count) return;
+    if (![layouts isKindOfClass:[NSArray class]] || (NSUInteger)idx >= layouts.count) return nil;
     id layout = layouts[(NSUInteger)idx];
     id item = nil;
     SEL cSel = NSSelectorFromString(@"centerItem");
@@ -898,335 +782,22 @@ static void VFKillCardAtIndex(NSInteger idx) {
             if ([all isKindOfClass:[NSArray class]] && all.count > 0) item = all.firstObject;
         }
     }
+    return item;
+}
+
+static BOOL VFKillCardItem(id item) {
+    if (!item) return NO;
+    id coord = VFCoordinator();
+    if (!coord) return NO;
     SEL delSel = NSSelectorFromString(@"deleteAppLayoutForDisplayItem:");
-    if (!item || ![coord respondsToSelector:delSel]) return;
-    
+    if (![coord respondsToSelector:delSel]) return NO;
+    BOOL did = YES;
     @try { ((void (*)(id, SEL, id))objc_msgSend)(coord, delSel, item); }
-    @catch (NSException *e) {  }
+    @catch (NSException *e) { did = NO; }
     NSUInteger remain = VFRecentAppCount();
     gVFCachedCount = remain > 0 ? remain : 1;
+    return did;
 }
-
-#pragma mark - HUD (plain UIKit controls on the switcher view)
-
-@interface VFHUD : NSObject
-@property (nonatomic, weak) UIView *hostView;
-@property (nonatomic, strong) UILabel *memoryLabel;
-@property (nonatomic, strong) UIButton *clearButton;
-@property (nonatomic, strong) UIButton *gearButton;
-@property (nonatomic, strong) UIView *settingsView;
-@property (nonatomic, strong) UILabel *hintLabel;
-@property (nonatomic, strong) UISwitch *memorySwitch;
-@property (nonatomic, strong) UISwitch *clearSwitch;
-@property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, assign) BOOL settingsShown;
-@property (nonatomic, assign) BOOL built;
-@property (nonatomic, assign) BOOL autoVisible;
-@property (nonatomic, assign) NSUInteger tickCount;
-@property (nonatomic, strong) NSArray *pendingItems;
-@property (nonatomic, strong) id pendingCoordinator;
-@property (nonatomic, assign) NSUInteger pendingIndex;
-+ (instancetype)shared;
-- (void)attachToView:(UIView *)view;
-- (void)setVisible:(BOOL)visible;
-- (void)layoutHUD;
-- (BOOL)isHUDView:(UIView *)view;
-@end
-
-@implementation VFHUD
-
-+ (instancetype)shared {
-    static VFHUD *inst = nil;
-    if (!inst) inst = [[VFHUD alloc] init];
-    return inst;
-}
-
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        _timer = [NSTimer timerWithTimeInterval:0.25 target:self selector:@selector(tick) userInfo:nil repeats:YES];
-        [[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
-    }
-    return self;
-}
-
-- (void)vfMarkHUD:(UIView *)v {
-    objc_setAssociatedObject(v, "VFlowHUD", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-- (void)vfBuildIfNeeded {
-    if (self.built) return;
-    self.built = YES;
-
-    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
-    label.backgroundColor = [UIColor clearColor];
-    label.textColor = [UIColor whiteColor];
-    label.font = [UIFont monospacedDigitSystemFontOfSize:15.0 weight:UIFontWeightSemibold];
-    label.textAlignment = NSTextAlignmentRight;
-    label.adjustsFontSizeToFitWidth = YES;
-    label.minimumScaleFactor = 0.8;
-    label.userInteractionEnabled = YES;
-    label.layer.shadowColor = [UIColor blackColor].CGColor;
-    label.layer.shadowOpacity = 0.7;
-    label.layer.shadowRadius = 3.0;
-    label.layer.shadowOffset = CGSizeMake(0.0, 1.0);
-    label.text = VFMemoryString();
-    self.memoryLabel = label;
-
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    // Xiaomi-style clear-all: white circle with a dark xmark, floating over the bottom row.
-    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.94];
-    btn.layer.cornerRadius = 20.0;
-    btn.layer.shadowColor = [UIColor blackColor].CGColor;
-    btn.layer.shadowOpacity = 0.18;
-    btn.layer.shadowRadius = 8.0;
-    btn.layer.shadowOffset = CGSizeMake(0.0, 2.0);
-    UIImage *xmark = [UIImage systemImageNamed:@"xmark"
-                             withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17.0
-                                                                                                       weight:UIImageSymbolWeightSemibold]];
-    if (xmark) {
-        [btn setImage:xmark forState:UIControlStateNormal];
-        btn.tintColor = [UIColor colorWithWhite:0.12 alpha:1.0];
-    } else {
-        [btn setTitle:@"✕" forState:UIControlStateNormal];
-        [btn setTitleColor:[UIColor colorWithWhite:0.12 alpha:1.0] forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
-    }
-    [btn addTarget:self action:@selector(clearTapped) forControlEvents:UIControlEventTouchUpInside];
-    self.clearButton = btn;
-
-    UIButton *gear = [UIButton buttonWithType:UIButtonTypeCustom];
-    gear.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
-    gear.layer.cornerRadius = 15.0;
-    UIImage *gimg = [UIImage systemImageNamed:@"gearshape.fill"
-                              withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15.0
-                                                                                                        weight:UIImageSymbolWeightMedium]];
-    if (gimg) {
-        [gear setImage:gimg forState:UIControlStateNormal];
-        gear.tintColor = [UIColor whiteColor];
-    } else {
-        [gear setTitle:@"⚙" forState:UIControlStateNormal];
-        [gear setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    }
-    [gear addTarget:self action:@selector(settingsTapped) forControlEvents:UIControlEventTouchUpInside];
-    self.gearButton = gear;
-
-    UIView *sv = [[UIView alloc] initWithFrame:CGRectZero];
-    sv.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
-    sv.layer.cornerRadius = 14.0;
-    sv.layer.masksToBounds = YES;
-    sv.hidden = YES;
-    self.settingsView = sv;
-
-    NSArray *titles = @[@"显示右上角内存文字", @"显示底部 ✕ 清空按钮"];
-    for (int i = 0; i < 2; i++) {
-        UILabel *l = [[UILabel alloc] initWithFrame:CGRectZero];
-        l.text = titles[i];
-        l.textColor = [UIColor whiteColor];
-        l.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
-        l.tag = 201 + i;
-        [sv addSubview:l];
-        UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
-        sw.tag = 101 + i;
-        sw.onTintColor = [UIColor systemGreenColor];
-        [sw addTarget:self action:@selector(settingSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-        [sv addSubview:sw];
-        if (i == 0) self.memorySwitch = sw;
-        else self.clearSwitch = sw;
-    }
-
-    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectZero];
-    hint.text = @"改完立即生效 · 点齿轮关闭";
-    hint.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
-    hint.font = [UIFont systemFontOfSize:11.0];
-    hint.numberOfLines = 2;
-    hint.textAlignment = NSTextAlignmentCenter;
-    [sv addSubview:hint];
-    self.hintLabel = hint;
-
-    for (UIView *hv in @[self.memoryLabel, self.clearButton, self.gearButton, self.settingsView]) {
-        [self vfMarkHUD:hv];
-        hv.hidden = YES;
-    }
-    [self syncSwitches];
-}
-
-- (void)syncSwitches {
-    self.memorySwitch.on = gShowMemory;
-    self.clearSwitch.on = gShowClear;
-}
-
-- (void)attachToView:(UIView *)view {
-    if (!view) return;
-    [self vfBuildIfNeeded];
-    if (self.hostView != view || self.memoryLabel.superview != view) {
-        NSArray *all = @[self.memoryLabel, self.gearButton, self.clearButton, self.settingsView];
-        for (UIView *v in all) [v removeFromSuperview];
-        self.hostView = view;
-        for (UIView *v in all) [view addSubview:v];
-    }
-    [self setVisible:self.autoVisible];
-    [self layoutHUD];
-}
-
-- (void)setVisible:(BOOL)visible {
-    if (!self.built) return;
-    self.memoryLabel.hidden = !(visible && gShowMemory);
-    self.clearButton.hidden = !(visible && gShowClear);
-    self.clearButton.enabled = (visible && gShowClear);
-    self.gearButton.hidden = !visible;
-    if (!visible) {
-        self.settingsShown = NO;
-        self.settingsView.hidden = YES;
-    } else {
-        self.settingsView.hidden = !self.settingsShown;
-    }
-}
-
-- (void)layoutHUD {
-    UIView *v = self.hostView;
-    if (!v || !self.built) return;
-    CGFloat W = v.bounds.size.width;
-    CGFloat H = v.bounds.size.height;
-    if (W < 1.0 || H < 1.0) return;
-
-    CGFloat gearS = 32.0;
-    self.gearButton.frame = CGRectMake(W - 10.0 - gearS, 22.0, gearS, gearS);
-    CGFloat labelW = 170.0;
-    CGFloat labelH = 21.0;
-    self.memoryLabel.frame = CGRectMake(W - 12.0 - gearS - 6.0 - labelW, 27.0, labelW, labelH);
-
-    CGFloat d = 40.0;
-    self.clearButton.frame = CGRectMake((W - d) * 0.5, H - d - 16.0, d, d);
-
-    CGFloat swW = MIN(310.0, W - 28.0);
-    CGFloat swH = 148.0;
-    self.settingsView.frame = CGRectMake((W - swW) * 0.5, 52.0, swW, swH);
-    for (int i = 0; i < 2; i++) {
-        UIView *l = [self.settingsView viewWithTag:201 + i];
-        UIView *sw = [self.settingsView viewWithTag:101 + i];
-        CGFloat rowY = 16.0 + (CGFloat)i * 48.0;
-        l.frame = CGRectMake(16.0, rowY, swW - 16.0 - 60.0 - 12.0, 31.0);
-        sw.frame = CGRectMake(swW - 16.0 - 51.0, rowY, 51.0, 31.0);
-    }
-    self.hintLabel.frame = CGRectMake(8.0, 112.0, swW - 16.0, 24.0);
-
-    [v bringSubviewToFront:self.memoryLabel];
-    [v bringSubviewToFront:self.gearButton];
-    [v bringSubviewToFront:self.clearButton];
-    [v bringSubviewToFront:self.settingsView];
-}
-
-- (BOOL)isHUDView:(UIView *)view {
-    UIView *v = view; int d = 0;
-    while (v && d < 12) {
-        if (objc_getAssociatedObject(v, "VFlowHUD")) return YES;
-        v = v.superview; d++;
-    }
-    return NO;
-}
-
-- (void)tick {
-    UIView *host = self.hostView;
-    if (!host || !self.built) return;
-    self.tickCount += 1;
-
-    // HUD follows reality: shown only while the switcher is genuinely presented and
-    // real cards are on screen (SpringBoard re-delivers viewDidAppear on a phantom /
-    // empty page after exiting, where cards are not visible).
-    BOOL cardsUp = NO;
-    if (gEnabled && !gClearing && !gVFExiting && host.window &&
-        !host.window.hidden && host.window.alpha > 0.05) {
-        cardsUp = VFAuthSwitcherVisible(host) && VFHasVisibleCard(host);
-    }
-    if (cardsUp != self.autoVisible) {
-        self.autoVisible = cardsUp;
-        [self setVisible:cardsUp];
-    }
-
-    if (host.window == nil) return;
-    if ((self.tickCount % 8) == 0 && self.hostView == host) [self layoutHUD];
-    if ((self.tickCount % 4) == 0 && self.autoVisible && !self.memoryLabel.hidden) {
-        NSString *text = VFMemoryString();
-        if (![self.memoryLabel.text isEqualToString:text]) self.memoryLabel.text = text;
-    }
-}
-
-- (void)settingsTapped {
-    if (!self.gearButton || self.gearButton.hidden) return;
-    self.settingsShown = !self.settingsShown;
-    [self syncSwitches];
-    [self setVisible:self.autoVisible];
-}
-
-- (void)settingSwitchChanged:(UISwitch *)sw {
-    if (sw.tag == 101) gShowMemory = sw.isOn;
-    else if (sw.tag == 102) gShowClear = sw.isOn;
-    VFSavePrefs();
-    [self setVisible:self.autoVisible];
-    [self layoutHUD];
-}
-
-#pragma mark Clear-all (native coordinator deletion + unified exit)
-
-- (void)clearTapped {
-    if (gClearing) return;
-    id coord = VFCoordinator();
-    if (!coord) return;
-    gClearing = YES;
-    [self setVisible:NO];
-
-    NSMutableArray *items = [NSMutableArray array];
-    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
-    if ([coord respondsToSelector:rsel]) {
-        NSArray *layouts = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
-        if ([layouts isKindOfClass:[NSArray class]]) {
-            for (id layout in layouts) {
-                SEL isel = NSSelectorFromString(@"allItems");
-                if (![layout respondsToSelector:isel]) continue;
-                NSArray *all = ((id (*)(id, SEL))objc_msgSend)(layout, isel);
-                if (![all isKindOfClass:[NSArray class]]) continue;
-                for (id it in all) {
-                    if (it && ![items containsObject:it]) [items addObject:it];
-                }
-            }
-        }
-    }
-    
-    self.pendingCoordinator = coord;
-    self.pendingItems = items;
-    self.pendingIndex = 0;
-    [self vfDeleteNextItem];
-}
-
-- (void)vfDeleteNextItem {
-    id coord = self.pendingCoordinator;
-    if (!coord) { gClearing = NO; return; }
-    if (self.pendingIndex >= self.pendingItems.count) {
-        SEL ds = NSSelectorFromString(@"dismissMainSwitcherNoninteractivelyAnimated:");
-        if ([coord respondsToSelector:ds]) {
-            
-            @try { ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, ds, YES); }
-            @catch (NSException *e) {  }
-        }
-        self.pendingItems = nil;
-        self.pendingCoordinator = nil;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            gClearing = NO;
-        });
-        return;
-    }
-    id item = self.pendingItems[self.pendingIndex];
-    self.pendingIndex += 1;
-    SEL delSel = NSSelectorFromString(@"deleteAppLayoutForDisplayItem:");
-    if ([coord respondsToSelector:delSel]) {
-        @try { ((void (*)(id, SEL, id))objc_msgSend)(coord, delSel, item); }
-        @catch (NSException *e) {  }
-    }
-    [self performSelector:@selector(vfDeleteNextItem) withObject:nil afterDelay:0.03];
-}
-
-@end
 
 #pragma mark - Unified exit engine
 //
@@ -1257,542 +828,15 @@ static void VFKillCardAtIndex(NSInteger idx) {
 //             -> retreat style)
 //    All   = dismissAllSwitchersNoninteractivelyAnimated:
 //
-typedef NS_ENUM(NSInteger, VFExitTrigger) {
-    VFExitTriggerMain = 0,
-    VFExitTriggerToApp = 1,
-    VFExitTriggerAll = 2,
-};
 
-static BOOL gVFReplaying = NO;      // our own non-animated teardown call is being sent
-static BOOL gVFInNativeToApp = NO;  // 4.10: SpringBoard's OWN card->app zoom is running; suspend our interference
-static dispatch_source_t gVFNativePollTimer = nil;
-static BOOL gVFNativeTransEnded = NO; // viewDidDisappear seen while our native toApp zoom ran
-static UIWindow *gVFExitWindow = nil;
-static UIView *gVFExitSheet = nil;  // full-screen container inside the overlay (removed on finish)
-static NSUInteger gVFExitToken = 0;
-static UIViewPropertyAnimator *gVFExitAnimator = nil;  // retained while the exit motion runs
-static dispatch_source_t gVFExitPollTimer = nil;       // watches for the native launch transition to end
-static void VFReplayTeardown(id coord, VFExitTrigger trigger, id layout, BOOL floating);
-static __weak id gVFExitCoordCtx = nil;
-static __weak id gVFExitLayoutCtx = nil;
-static VFExitTrigger gVFExitTriggerCtx = VFExitTriggerMain;
-static BOOL gVFExitFloatingCtx = NO;
-static BOOL gVFExitNeedsCleanup = NO;
-static BOOL gVFBurstGuard = NO;
-static BOOL gVFNativeHomeExit = NO;
-static BOOL gVFTrollPadGrid = NO;    // 4.37: vertical continuous grid from original VFlow layout (same card size ~147pt)
-#if VFLOW_LOGGING
-static char gVFLogPath[256] = {0};
-static int gVFLogInit = 0;
-static void VFLogImpl(NSString *fmt, ...) {
-    if (!gVFLogInit) {
-        gVFLogInit = 1;
-        const char *cands[] = {"/var/mobile/Library/Preferences/VFlow.log", "/var/tmp/VFlow.log", "/tmp/VFlow.log"};
-        for (int i = 0; i < 3; i++) {
-            FILE *tf = fopen(cands[i], "a");
-            if (tf) { fclose(tf); strncpy(gVFLogPath, cands[i], sizeof(gVFLogPath) - 1); break; }
-        }
-        VFLogImpl(@"---- VFlow log start ----");
-    }
-    if (!gVFLogPath[0]) return;
-    FILE *fp = fopen(gVFLogPath, "a");
-    if (!fp) return;
-    va_list ap; va_start(ap, fmt);
-    NSString *m = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    fprintf(fp, "%.3f [%d] %s\n", CFAbsoluteTimeGetCurrent(), (int)getpid(), [m UTF8String]);
-    fclose(fp);
-}
-#endif
 
-static void VFStopExitPoll(void) {
-    if (gVFExitPollTimer) {
-        dispatch_source_cancel(gVFExitPollTimer);
-        gVFExitPollTimer = nil;
-    }
-}
-
-// SpringBoard keeps the switcher window on screen (and runs its OWN card->app zoom /
-// home transition inside or above it) until the launch transaction finishes. Our
-// overlay must stay opaque until that window is truly gone, otherwise the native
-// zoom / grid leaks through ("flash", "still zooms like before").
-static BOOL VFSwitcherWindowGone(UIWindow *w) {
-    if (!w) return YES;
-    if (w.hidden || w.alpha < 0.05) return YES;
-    @try { if (w.windowScene == nil) return YES; } @catch (NSException *e) {}
-    // NOTE: do NOT test rootViewController here — SpringBoard detaches the fluid
-    // switcher VC early (~0.2s) while the window / native zoom container live on.
-    @try {
-        NSArray *ws = [UIApplication sharedApplication].windows;
-        if ([ws isKindOfClass:[NSArray class]] && ![ws containsObject:w]) return YES;
-    } @catch (NSException *e) {}
-    return NO;
-}
-
-// Poll every 30ms; fire onDone once the native transition is over (or deadline hit).
-static void VFStartExitPoll(NSUInteger token, UIWindow *swin, NSTimeInterval deadline, void (^onDone)(void)) {
-    VFStopExitPoll();
-    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)),
-                              (uint64_t)(0.03 * NSEC_PER_SEC), (uint64_t)(0.01 * NSEC_PER_SEC));
-    dispatch_source_set_event_handler(t, ^{
-        if (token != gVFExitToken) { VFStopExitPoll(); return; }
-        BOOL gone = VFSwitcherWindowGone(swin);
-        if (gone || CFAbsoluteTimeGetCurrent() >= deadline) {
-            VFStopExitPoll();
-            
-            onDone();
-        }
-    });
-    gVFExitPollTimer = t;
-    dispatch_resume(t);
-}
-
-static void VFFinishExitOverlay(void) {
-    NSUInteger oldTok = gVFExitToken;
-    gVFExitToken += 1;
-    VFStopExitPoll();
-    if (gVFExitAnimator) {
-        [gVFExitAnimator stopAnimation:YES];
-        gVFExitAnimator = nil;
-    }
-    BOOL need = gVFExitNeedsCleanup;
-    gVFExitNeedsCleanup = NO;
-    id ctx = gVFExitCoordCtx;
-    VFExitTrigger trig = gVFExitTriggerCtx;
-    id lay = gVFExitLayoutCtx;
-    BOOL flt = gVFExitFloatingCtx;
-    UIView *sheet = gVFExitSheet;
-    gVFExitSheet = nil;
-    if (sheet) {
-        [sheet.layer removeAllAnimations];
-        [sheet removeFromSuperview];
-    }
-    UIWindow *ow = gVFExitWindow;
-    gVFExitWindow = nil;
-    if (ow) {
-        ow.hidden = YES;
-        ow.rootViewController = nil;
-    }
-    if (need && !gVFReplaying && ctx) {
-        UIView *hv = gVFHostView;
-        BOOL up = (hv && hv.window && !hv.window.hidden && hv.window.alpha > 0.05);
-        VFLog(@"FinishExit: token=%lu hostStillUp=%d ctx=%p", (unsigned long)oldTok, up, ctx);
-        if (up) {
-            VFLog(@"FinishExit: host still visible -> replay teardown trigger=%ld", (long)trig);
-            VFReplayTeardown(ctx, trig, lay, flt);
-        }
-    }
-    gVFExitCoordCtx = nil;
-    gVFExitLayoutCtx = nil;
-    gVFExiting = NO;
-}
-
-// Clear, non-interactive overlay window directly above the switcher window.
-// outRoot receives its root view (same coordinate space as `below`).
-static UIWindow *VFExitOverlayShell(UIWindow *below, UIView **outRoot) {
-    UIWindow *ovw = nil;
-    @try {
-        if (below.windowScene) ovw = [[UIWindow alloc] initWithWindowScene:below.windowScene];
-    } @catch (NSException *e) { ovw = nil; }
-    if (!ovw) {
-        @try { ovw = [[UIWindow alloc] initWithFrame:below.bounds]; } @catch (NSException *e) { ovw = nil; }
-    }
-    if (!ovw) return nil;
-    ovw.frame = below.frame;
-    ovw.windowLevel = below.windowLevel + 100.0;   // above SpringBoard's own launch-transition containers too
-    ovw.backgroundColor = [UIColor clearColor];
-    ovw.userInteractionEnabled = NO;
-    UIViewController *vc = [[UIViewController alloc] init];
-    vc.view.backgroundColor = [UIColor clearColor];
-    vc.view.frame = ovw.bounds;
-    vc.view.clipsToBounds = YES;
-    ovw.rootViewController = vc;
-    if (outRoot) *outRoot = vc.view;
-    return ovw;
-}
-
-static UIImageView *VFExitImageView(UIImage *image, CGRect frame) {
-    UIImageView *iv = [[UIImageView alloc] initWithFrame:frame];
-    iv.image = image;
-    iv.contentMode = UIViewContentModeScaleToFill;
-    iv.userInteractionEnabled = NO;
-    return iv;
-}
-
-// The tapped card cropped out of the full-window snapshot, rounded like a real card.
-static UIView *VFExitCropCard(UIImage *snap, CGRect cardRect, CGFloat rad, CGFloat scale) {
-    if (!snap || !snap.CGImage) return nil;
-    UIImage *cropped = nil;
-    @try {
-        CGRect crop = CGRectMake(cardRect.origin.x * scale, cardRect.origin.y * scale,
-                                 cardRect.size.width * scale, cardRect.size.height * scale);
-        CGImageRef cg = CGImageCreateWithImageInRect(snap.CGImage, crop);
-        if (cg) {
-            cropped = [UIImage imageWithCGImage:cg scale:scale orientation:UIImageOrientationUp];
-            CGImageRelease(cg);
-        }
-    } @catch (NSException *e) { cropped = nil; }
-    if (!cropped) return nil;
-    UIView *card = [[UIView alloc] initWithFrame:cardRect];
-    card.backgroundColor = [UIColor clearColor];
-    card.userInteractionEnabled = NO;
-    card.layer.cornerRadius = rad;
-    card.layer.masksToBounds = YES;
-    UIImageView *iv = VFExitImageView(cropped, card.bounds);
-    iv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [card addSubview:iv];
-    return card;
-}
-
-// On-screen rect of the tapped card, from the SAME layout function the modifier uses.
-static CGRect VFExitCardRect(UIWindow *win, NSInteger idx) {
-    if (!win || idx < 0) return CGRectNull;
-    NSUInteger count = VFRecentAppCount();
-    if (count == 0) count = gVFCachedCount;
-    if (count == 0 || (NSUInteger)idx >= count) return CGRectNull;
-    CGFloat oy = gVFHasGridOffset ? gVFLastGridOffsetY : 0.0;
-    VFLayout L = VFLayoutMake(count, win.bounds, 26.0, gVFNativeScale);
-    CGRect r = VFCellFrame(L, (NSUInteger)idx, oy);
-    CGRect vis = CGRectIntersection(r, win.bounds);
-    if (CGRectIsNull(vis) || vis.size.width < 40.0 || vis.size.height < 60.0) return CGRectNull;
-    if (vis.size.height < r.size.height * 0.55) return CGRectNull;   // peeking row: use retreat style
-    return r;
-}
-
-// Send the SAME coordinator selector that triggered the exit, but non-animated.
-// Our coordinator hooks see gVFReplaying and forward straight to the original.
-static void VFReplayTeardown(id coord, VFExitTrigger trigger, id layout, BOOL floating) {
-    if (!coord) return;
-    gVFReplaying = YES;
-    @try {
-        if (trigger == VFExitTriggerToApp) {
-            SEL sel = NSSelectorFromString(@"_dismissSwitcherNoninteractivelyToAppLayout:dismissFloatingSwitcher:animated:");
-            if ([coord respondsToSelector:sel])
-                ((void (*)(id, SEL, id, BOOL, BOOL))objc_msgSend)(coord, sel, layout, floating, NO);
-        } else if (trigger == VFExitTriggerAll) {
-            SEL sel = NSSelectorFromString(@"dismissAllSwitchersNoninteractivelyAnimated:");
-            if ([coord respondsToSelector:sel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, sel, NO);
-            } else {
-                SEL s2 = NSSelectorFromString(@"dismissMainSwitcherNoninteractivelyAnimated:");
-                if ([coord respondsToSelector:s2]) ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, s2, NO);
-            }
-        } else {
-            SEL sel = NSSelectorFromString(@"dismissMainSwitcherNoninteractivelyAnimated:");
-            if ([coord respondsToSelector:sel])
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, sel, NO);
-        }
-    } @catch (NSException *e) {
-        
-    }
-    gVFReplaying = NO;
-}
-
-// 4.15.0: opened from Home / other -> freeze the switcher, tear it down instantly
-// underneath, then play an app->home style zoom-out (shrink to the centre and fade
-// until completely gone) on the frozen frame.
-static BOOL VFPlayHomeZoomOutDismiss(id coord, VFExitTrigger trigger, id layout, BOOL floating) {
-    VFLog(@"VFPlayHome: enter coord=%p trigger=%ld exiting=%d native=%d clearing=%d", coord, (long)trigger, gVFExiting, gVFInNativeToApp, gClearing);
-    if (!coord || gVFExiting) { VFLog(@"VFPlayHome: early return coord=%p exiting=%d", coord, gVFExiting); return NO; }
-    UIView *host = gVFHostView;
-    UIWindow *swin = host.window;
-    if (!swin || swin.hidden || swin.alpha < 0.05) {
-        VFLog(@"VFPlayHome: host window unavailable host=%p win=%p hidden=%d alpha=%.2f", host, swin, swin ? swin.hidden : -1, swin ? swin.alpha : -1.0);
-        return NO;
-    }
-    VFCancelPanOverlay();
-    gVFExiting = YES;
-    CGFloat snapScale = swin.screen ? swin.screen.scale : [UIScreen mainScreen].scale;
-    if (snapScale < 1.0) snapScale = 1.0;
-    UIView *gearV = nil; UIView *settingsV = nil;
-    @try { gearV = [host valueForKey:@"gearButton"]; settingsV = [host valueForKey:@"settingsView"]; } @catch (NSException *e) { gearV = nil; settingsV = nil; }
-    BOOL gearWasHidden = gearV ? gearV.hidden : YES;
-    BOOL settingsWasHidden = settingsV ? settingsV.hidden : YES;
-    if (gearV) gearV.hidden = YES;
-    if (settingsV) settingsV.hidden = YES;
-    UIImage *snap = VFCaptureWindowImage(swin);
-    if (!snap || !snap.CGImage) {
-        if (gearV) gearV.hidden = gearWasHidden;
-        if (settingsV) settingsV.hidden = settingsWasHidden;
-        gVFExiting = NO;
-        VFLog(@"VFPlayHome: snapshot failed -> abort");
-        return NO;
-    }
-    UIView *root = nil;
-    UIWindow *ovw = VFExitOverlayShell(swin, &root);
-    if (!ovw || !root) {
-        if (gearV) gearV.hidden = gearWasHidden;
-        if (settingsV) settingsV.hidden = settingsWasHidden;
-        gVFExiting = NO;
-        VFLog(@"VFPlayHome: overlay shell failed -> abort");
-        return NO;
-    }
-
-    gVFExitToken += 1;
-    NSUInteger token = gVFExitToken;
-    VFStopExitPoll();
-    if (gVFExitAnimator) { [gVFExitAnimator stopAnimation:YES]; gVFExitAnimator = nil; }
-
-    CGFloat W = root.bounds.size.width, H = root.bounds.size.height;
-    if (W < 1.0 || H < 1.0) {
-        ovw.hidden = YES; ovw.rootViewController = nil;
-        gVFExiting = NO;
-        VFLog(@"VFPlayHome: bad bounds %.1fx%.1f -> abort", W, H);
-        return NO;
-    }
-
-    UIView *container = [[UIView alloc] initWithFrame:root.bounds];
-    container.backgroundColor = [UIColor clearColor];
-    container.userInteractionEnabled = NO;
-    container.clipsToBounds = YES;
-    [root addSubview:container];
-    gVFExitWindow = ovw;
-    gVFExitSheet = container;
-    ovw.hidden = NO;
-    gVFExitCoordCtx = coord;
-    gVFExitLayoutCtx = layout;
-    gVFExitTriggerCtx = trigger;
-    gVFExitFloatingCtx = floating;
-    gVFExitNeedsCleanup = YES;
-    VFLog(@"VFPlayHome: token=%lu snapshot=%.0fx%.0f scale=%.1f overlay=%.0fx%.0f -> teardown", (unsigned long)token, snap.size.width, snap.size.height, snapScale, W, H);
-    VFReplayTeardown(coord, trigger, layout, floating);
-    UIView *hvAfter = gVFHostView;
-    VFLog(@"VFPlayHome: teardown done hostWin=%p hidden=%d alpha=%.2f", hvAfter ? hvAfter.window : nil, (hvAfter && hvAfter.window) ? hvAfter.window.hidden : -1, (hvAfter && hvAfter.window) ? hvAfter.window.alpha : -1.0);
-    if (gearV) gearV.hidden = gearWasHidden;
-    if (settingsV) settingsV.hidden = settingsWasHidden;
-
-    // 4.24.0: break the frozen switcher frame into small particles that scatter outward and vanish (immediate teardown done above).
-    CGImageRef full = snap.CGImage;
-    size_t imgW = CGImageGetWidth(full), imgH = CGImageGetHeight(full);
-    CGFloat imgScale = snap.scale > 0.5 ? snap.scale : snapScale;
-    const CGFloat cellPt = 10.0;
-    NSUInteger cols = (NSUInteger)ceil(W / cellPt), rows = (NSUInteger)ceil(H / cellPt);
-    NSMutableArray<CALayer *> *parts = [NSMutableArray arrayWithCapacity:cols * rows];
-    NSUInteger maxCols = 44; // cap for safety on big screens
-    if (cols > maxCols) { cols = maxCols; }
-    NSUInteger maxRows = 76;
-    if (rows > maxRows) { rows = maxRows; }
-    CGFloat cw = W / (CGFloat)cols, ch = H / (CGFloat)rows;
-    for (NSUInteger r = 0; r < rows; r++) {
-        for (NSUInteger c = 0; c < cols; c++) {
-            CGFloat x0 = (CGFloat)c * cw, y0 = (CGFloat)r * ch;
-            CGFloat pw = MIN(cw, W - x0), ph = MIN(ch, H - y0);
-            if (pw < 0.5 || ph < 0.5) continue;
-            size_t px0 = (size_t)floor(x0 * imgScale), py0 = (size_t)floor(y0 * imgScale);
-            size_t px1 = (size_t)MIN((double)imgW, ceil((x0 + pw) * imgScale));
-            size_t py1 = (size_t)MIN((double)imgH, ceil((y0 + ph) * imgScale));
-            if (px1 <= px0 + 1 || py1 <= py0 + 1) continue;
-            CGRect px = CGRectMake((CGFloat)px0, (CGFloat)py0, (CGFloat)(px1 - px0), (CGFloat)(py1 - py0));
-            CGImageRef cg = CGImageCreateWithImageInRect(full, px);
-            if (!cg) continue;
-            CALayer *part = [CALayer layer];
-            part.bounds = CGRectMake(0, 0, pw, ph);
-            part.position = CGPointMake(x0 + pw * 0.5, y0 + ph * 0.5);
-            part.contents = (__bridge id)cg;
-            part.contentsScale = imgScale;
-            part.contentsGravity = kCAGravityResize;
-            part.cornerRadius = 1.4;
-            part.masksToBounds = YES;
-            [container.layer addSublayer:part];
-            [parts addObject:part];
-            CGImageRelease(cg);
-        }
-    }
-    if (parts.count == 0) { VFLog(@"VFPlayHome: no particles -> finish"); VFFinishExitOverlay(); return YES; }
-
-    CFTimeInterval now = CACurrentMediaTime();
-    const CFTimeInterval baseDur = 0.50, varDur = 0.18, maxDelay = 0.06;
-    CGFloat cx0 = W * 0.5, cy0 = H * 0.5;
-    for (CALayer *part in parts) {
-        CGPoint p0 = part.position;
-        CGFloat dx = p0.x - cx0, dy = p0.y - cy0;
-        CGFloat len = sqrt(dx * dx + dy * dy);
-        if (len < 24.0) {
-            CGFloat ang = ((CGFloat)arc4random_uniform(3600)) / 10.0 * (CGFloat)M_PI / 180.0;
-            dx = cos(ang); dy = sin(ang); len = 1.0;
-        }
-        dx /= len; dy /= len;
-        CGFloat jitter = (((CGFloat)arc4random_uniform(2000)) / 1000.0 - 1.0) * 0.35; // -0.35..0.35 rad
-        CGFloat ca = cos(jitter), sa = sin(jitter);
-        CGFloat ux = dx * ca - dy * sa, uy = dx * sa + dy * ca;
-        CGFloat dist = 34.0 + (CGFloat)arc4random_uniform(90); // 34..123 pt drift
-        CGPoint p1 = CGPointMake(p0.x + ux * dist, p0.y + uy * dist - 8.0);
-        CGFloat bend = (((CGFloat)arc4random_uniform(2000)) / 1000.0 - 1.0) * dist * 0.22;
-        CGPoint ctrl = CGPointMake(p0.x + ux * dist * 0.5 - uy * bend, p0.y + uy * dist * 0.5 + ux * bend - 4.0);
-        UIBezierPath *path = [UIBezierPath bezierPath];
-        [path moveToPoint:p0];
-        [path addQuadCurveToPoint:p1 controlPoint:ctrl];
-
-        CFTimeInterval dur = baseDur + ((CGFloat)arc4random_uniform(180) / 1000.0);
-        CFTimeInterval delay = ((CGFloat)arc4random_uniform(60) / 1000.0);
-
-        CAKeyframeAnimation *pos = [CAKeyframeAnimation animationWithKeyPath:@"position"];
-        pos.path = path.CGPath;
-        pos.calculationMode = kCAAnimationPaced;
-        pos.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-
-        CAKeyframeAnimation *op = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-        op.values = @[@1.0, @1.0, @0.0];
-        op.keyTimes = @[@0.0, @0.30, @1.0];
-        op.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
-                               [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn]];
-
-        CAKeyframeAnimation *sc = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
-        CGFloat endScale = 0.16 + ((CGFloat)arc4random_uniform(220) / 1000.0);
-        CGFloat rot = (((CGFloat)arc4random_uniform(2000)) / 1000.0 - 1.0) * 1.0;
-        CATransform3D endTf = CATransform3DConcat(CATransform3DMakeRotation(rot, 0, 0, 1),
-                                                  CATransform3DMakeScale(endScale, endScale, 1.0));
-        sc.values = @[[NSValue valueWithCATransform3D:CATransform3DIdentity],
-                      [NSValue valueWithCATransform3D:endTf]];
-        sc.keyTimes = @[@0.0, @1.0];
-        sc.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn]];
-
-        CAAnimationGroup *grp = [CAAnimationGroup animation];
-        grp.animations = @[pos, op, sc];
-        grp.duration = dur;
-        grp.beginTime = now + delay;
-        grp.fillMode = kCAFillModeBoth;
-        grp.removedOnCompletion = NO;
-        [part addAnimation:grp forKey:@"vfg.particle"];
-    }
-    VFLog(@"VFPlayHome: particle burst started parts=%lu dur~%.2f", (unsigned long)parts.count, maxDelay + baseDur + varDur);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((maxDelay + baseDur + varDur + 0.06) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (token == gVFExitToken) VFFinishExitOverlay();
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((maxDelay + baseDur + varDur + 0.30) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (token == gVFExitToken) VFFinishExitOverlay();
-    });
-    return YES;
-}
-
-static __attribute__((unused)) BOOL VFStartExit(VFExitTrigger trigger, id layout, BOOL floating, BOOL zoomCard) {
-    if (gVFExiting) return YES;
-    UIView *host = gVFHostView;
-    UIWindow *swin = host.window;
-    if (!swin || swin.hidden || swin.alpha < 0.05) return NO;
-    id coord = VFCoordinator();
-    if (!coord) return NO;
-
-    NSInteger openIdx = gVFPendingOpenIndex;     // consumed here (one exit = one tap)
-    gVFPendingOpenIndex = -1;
-
-    gVFExiting = YES;
-    gVFExitToken += 1;
-    NSUInteger token = gVFExitToken;
-    VFCancelPanOverlay();   // restore a dragged card / drop the drag overlay before freezing
-
-    // ---- decide the transition style BEFORE teardown (layout data is gone afterwards)
-    BOOL doZoom = zoomCard && (openIdx >= 0);
-    CGRect cardRect = doZoom ? VFExitCardRect(swin, openIdx) : CGRectNull;
-    if (CGRectIsNull(cardRect)) doZoom = NO;
-
-    CGFloat snapScale = swin.screen ? swin.screen.scale : [UIScreen mainScreen].scale;
-    if (snapScale < 1.0) snapScale = 1.0;
-    UIImage *snap = VFCaptureWindowImage(swin);
-
-    UIView *root = nil;
-    UIView *sheet = nil;
-    UIView *backdrop = nil;
-    UIView *cardView = nil;
-    if (snap) {
-        UIWindow *ovw = VFExitOverlayShell(swin, &root);
-        if (ovw && root) {
-            gVFExitWindow = ovw;
-            sheet = [[UIView alloc] initWithFrame:root.bounds];
-            sheet.backgroundColor = [UIColor clearColor];
-            sheet.userInteractionEnabled = NO;
-            [root addSubview:sheet];
-            backdrop = [[UIView alloc] initWithFrame:sheet.bounds];
-            backdrop.backgroundColor = [UIColor clearColor];
-            backdrop.userInteractionEnabled = NO;
-            [backdrop addSubview:VFExitImageView(snap, backdrop.bounds)];
-            [sheet addSubview:backdrop];
-            if (doZoom) {
-                CGFloat rad = cornerRadius * (cardRect.size.width / swin.bounds.size.width);
-                cardView = VFExitCropCard(snap, cardRect, rad, snapScale);
-                if (cardView) [sheet addSubview:cardView];
-                else doZoom = NO;
-            }
-            gVFExitSheet = sheet;
-            ovw.hidden = NO;
-        } else {
-            gVFExitWindow = nil;
-            gVFExitSheet = nil;
-            sheet = nil;
-        }
-    }
-    
-
-    // 1) synchronous native teardown (non-animated) under the frozen frame
-    VFReplayTeardown(coord, trigger, layout, floating);
-
-    // 2) play a smooth, bounce-free transition on the frozen frame
-    if (sheet) {
-        if (doZoom && cardView) {
-            // ---- Card tap -> App (4.9.0): NO zoom of our own. The tapped card becomes
-            //      the full screen in the SAME frame the overlay appears. The overlay
-            //      (now ABOVE SpringBoard's own launch-transition containers) stays
-            //      opaque until the switcher window is truly gone — i.e. until the
-            //      native card->app zoom underneath has fully finished — then one soft
-            //      0.22s dissolve into the live app. No flash, no second zoom.
-            gVFExitAnimator = nil;
-            cardView.frame = swin.bounds;
-            cardView.layer.cornerRadius = 0.0;
-            VFStartExitPoll(token, swin, CFAbsoluteTimeGetCurrent() + 2.0, ^{
-                if (token != gVFExitToken) return;
-                [UIView animateWithDuration:0.22 delay:0.0
-                                    options:(UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState)
-                                 animations:^{
-                    cardView.alpha = 0.0;
-                } completion:^(BOOL finished) {
-                    if (token == gVFExitToken) VFFinishExitOverlay();
-                }];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (token != gVFExitToken) return;
-                    VFFinishExitOverlay();
-                    
-                });
-            });
-        } else {
-            // ---- Blank tap / Home / clear-all (4.9.0): hold the frozen grid opaque
-            //      until the native home transition is over, THEN play the silky
-            //      S-curve retreat + fade. Nothing native can leak through the edges.
-            VFStartExitPoll(token, swin, CFAbsoluteTimeGetCurrent() + 2.0, ^{
-                if (token != gVFExitToken) return;
-                gVFExitAnimator = [[UIViewPropertyAnimator alloc]
-                    initWithDuration:0.42
-                       controlPoint1:CGPointMake(0.30, 0.0)
-                       controlPoint2:CGPointMake(0.20, 1.0)
-                          animations:^{
-                    sheet.transform = CGAffineTransformMakeScale(0.92, 0.92);
-                    sheet.alpha = 0.0;
-                }];
-                [gVFExitAnimator addCompletion:^(UIViewAnimatingPosition pos) {
-                    if (token != gVFExitToken) return;
-                    VFFinishExitOverlay();
-                    
-                }];
-                [gVFExitAnimator startAnimation];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (token != gVFExitToken) return;
-                    VFFinishExitOverlay();
-                    
-                });
-            });
-        }
-    } else {
-        VFFinishExitOverlay();
-    }
-    return YES;
-}
 
 #pragma mark - Tap / swipe gesture proxy
 
 @interface VFTapProxy : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
-- (void)handleTap:(UITapGestureRecognizer *)g;
 - (void)handleCardPan:(UIPanGestureRecognizer *)pan;
+- (void)handleCardTap:(UITapGestureRecognizer *)tap;
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer;
 @end
 
@@ -1807,62 +851,83 @@ static __attribute__((unused)) BOOL VFStartExit(VFExitTrigger trigger, id layout
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     if (!objc_getAssociatedObject(gestureRecognizer, "VFlowOwned")) return YES;
     if (![gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
-    return gEnabled && !gClearing && !gVFExiting && !gVFInNativeToApp;
-}
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
-shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    // Our host-level and window-level taps (and the card pan) may all run together;
-    // handleTap dedupes and ignores taps right after a pan.
+    if (!gEnabled || gClearing || gVFExiting) return NO;
+    if (gVFNativeGrid && gVFVerticalGrid) {
+        UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gestureRecognizer;
+        UIView *pv = pan.view;
+        if (!pv) return NO;
+        CGPoint t = [pan translationInView:pv];
+        CGPoint vel = [pan velocityInView:pv];
+        // vgrid9: card pan is horizontal delete only (left/right). Require a real
+        // horizontal drag so taps stay taps. Tap input itself is handled by our own
+        // single-tap recognizer on each card container (below), not by this pan.
+        BOOL horizontal = (fabs(t.x) >= 6.0 && fabs(t.x) > fabs(t.y) * 0.75) ||
+                          (fabs(vel.x) >= 140.0 && fabs(vel.x) > fabs(vel.y) * 1.15);
+        if (!horizontal) return NO;
+        if (objc_getAssociatedObject(gestureRecognizer, "VFlowHostPan")) {
+            UIView *host = gVFHostView ?: pv;
+            CGPoint p = [pan locationInView:host];
+            if (VFPointInHUD(host, p)) return NO;
+            if (!VFCardContainerAtPoint(host, p)) return NO;
+        }
+    }
     return YES;
 }
 
-- (void)handleTap:(UITapGestureRecognizer *)g {
-    UIView *host = gVFHostView;
-    if (!host || !host.window) return;
-    if (!gEnabled || gClearing || gVFExiting || gVFInNativeToApp) return;
+- (void)handleCardTap:(UITapGestureRecognizer *)tap {
+    UIView *v = tap.view;
+    if (!v || !gEnabled || gClearing || gVFExiting) return;
     double nowTap = CFAbsoluteTimeGetCurrent();
-    if (nowTap - gVFLastTapHandled < 0.05) return;   // same tap seen by two recognizers
-    CGPoint p = [g locationInView:host];
-    if (!CGRectContainsPoint(host.bounds, p)) return;
-    UIView *hit = [host hitTest:p withEvent:nil];
-    if (hit && [[VFHUD shared] isHUDView:hit]) return;
-    if (gVFPanActive || (nowTap - gVFLastPanEnd) < 0.30) {
-        
-        return;
+    // Only suppress when a real horizontal drag locked (mode 1) or just finished.
+    // A pan that began from micro-jitter but never locked (mode 0) must not block
+    // the single tap recognizer.
+    if (gVFPanMode == 1 || (nowTap - gVFLastPanEnd) < 0.25) {
+                return;
     }
-    if (!VFSwitcherCanExit()) return;
-    gVFLastTapHandled = nowTap;
-
-    // Only a real visible card container opens an app. Blank space (including the gaps
-    // between cards and the icon/name band) returns to Home.
-    NSInteger idx = VFCardIndexAtTapPoint(host, p);
-    if (idx >= 0) {
-        VFOpenCardAtIndex(idx);
-        return;
-    }
-    id coord = VFCoordinator();
-    SEL ds = NSSelectorFromString(@"dismissMainSwitcherNoninteractivelyAnimated:");
-    if (coord && [coord respondsToSelector:ds]) {
-        
-        @try { ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, ds, YES); }
-        @catch (NSException *e) {  }
-    }
+    if (!VFSwitcherCanExit() || !VFAuthSwitcherVisible(v)) return;
+    UIView *host = VFHostForGestureView(v);
+    NSInteger idx = VFCardIndexForView(v, host);
+        if (idx >= 0) VFOpenCardAtIndex(idx);
 }
 
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    // vgrid11: restore vgrid4 behavior (return YES). Tightening this to VFlowOwned-only
+    // in vgrid10 blocked the grid's outer UIScrollView pan, freezing vertical scrolling.
+    return YES;
+}
+
+
 - (void)handleCardPan:(UIPanGestureRecognizer *)pan {
-    UIView *v = pan.view;
-    if (!v || gClearing) return;
-    if (gVFExiting || gVFInNativeToApp || !VFAuthSwitcherVisible(v)) { VFCancelPanOverlay(); return; }
+    UIView *gestureView = pan.view;
+    if (!gestureView || gClearing) return;
+    UIGestureRecognizerState st = pan.state;
+    BOOL hostPan = (objc_getAssociatedObject(pan, "VFlowHostPan") != nil);
+    UIView *v = hostPan ? gVFPanTargetCard : gestureView;
+    if (st == UIGestureRecognizerStateBegan) {
+        if (hostPan) {
+            UIView *host = gVFHostView ?: gestureView;
+            CGPoint p = [pan locationInView:host];
+            v = VFCardContainerAtPoint(host, p);
+            gVFPanTargetCard = v;
+        } else {
+            gVFPanTargetCard = gestureView;
+        }
+        if (!v || !VFAuthSwitcherVisible(v)) { gVFPanTargetCard = nil; VFCancelPanOverlay(); return; }
+    }
+    if (!v) { VFCancelPanOverlay(); return; }
+    if (gVFExiting || !VFAuthSwitcherVisible(v)) { gVFPanTargetCard = nil; VFCancelPanOverlay(); return; }
 
     UIWindow *win = v.window;
-    CGPoint t = [pan translationInView:win ?: v];
+    CGPoint t = [pan translationInView:win ?: gestureView];
     CGFloat dx = t.x;
     CGFloat dy = t.y;
-    UIGestureRecognizerState st = pan.state;
 
     if (st == UIGestureRecognizerStateBegan) {
+                VFLockSingleCard(v);
         VFCancelPanOverlay();               // also finishes a pending snap-back overlay
+        gVFPanTargetCard = v;               // VFCancelPanOverlay cleared it; re-anchor this drag
         gVFPanActive = YES;                 // suppress the tap that follows a swipe
         NSArray *cands = VFFindOuterScrolls(v);
         gVFPanScrolls = [NSMutableArray array];
@@ -1873,19 +938,17 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             [gVFPanScrollWasEnabled addObject:@(sv.scrollEnabled)];
             [gVFPanScrollStarts addObject:[NSValue valueWithCGPoint:sv.contentOffset]];
         }
+        VFFreezePanScrolls();
         return;
     }
 
     if (st == UIGestureRecognizerStateChanged) {
         if (gVFPanMode == 0) {
-            // Direction lock: the first unambiguous axis decides the whole gesture.
-            if (fabs(dy) > 12.0 && fabs(dy) > fabs(dx)) {
-                gVFPanMode = 2;               // vertical scroll -> leave it to the system
-                gVFPanActive = NO;
-                return;
-            }
-            if (fabs(dx) > 10.0 && fabs(dx) >= fabs(dy)) {
-                gVFPanMode = 1;               // horizontal delete gesture
+            // [minus-scroll] vertical scrolling removed: pan is horizontal swipe-to-delete only.
+            // vgrid7: left or right horizontal drag.
+            CGFloat ax = fabs(dx), ay = fabs(dy);
+            if (ax >= 18.0 && ay < ax * 0.90) {
+                gVFPanMode = 1;               // clearly horizontal delete gesture
                 NSInteger idx = -1;
                 UIView *host = VFHostForGestureView(v);
                 NSString *vcn = NSStringFromClass([v class]);
@@ -1896,7 +959,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                 // gesture-start offset (the deck must not move up/down while swiping).
                 VFFreezePanScrolls();
                 gVFPanIdx = idx;
-                if (win) {
+                                if (win) {
                     CGRect wr = CGRectZero;
                     UIView *header = nil;
                     UIView *ov = VFCaptureCardOverlay(v, &header, &wr);
@@ -1935,9 +998,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (gVFPanOverlay) {
             CGPoint c = gVFPanHomeCenter;
             gVFPanOverlay.center = CGPointMake(c.x + dx, c.y);
-            CGFloat prog = MIN(1.0, fabs(dx) / 140.0);
-            CGFloat sc = 1.0 + 0.02 * prog;
+            CGFloat prog = MIN(1.0, fabs(dx) / 160.0);
+            CGFloat sc = 1.0 - 0.035 * prog;
             gVFPanOverlay.transform = CGAffineTransformMakeScale(sc, sc);
+            gVFPanOverlay.layer.shadowOpacity = 0.32f * (0.55f + 0.45f * (float)prog);
         }
         return;
     }
@@ -1948,14 +1012,18 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         CGFloat finalDX = dx;
 
         BOOL commit = NO;
-        if (mode == 1 && st == UIGestureRecognizerStateEnded && target >= 0) {
-            commit = (fabs(finalDX) >= 40.0);
-            if (!commit && fabs(finalDX) > 18.0) {
-                CGPoint vel = [pan velocityInView:win ?: v];
-                commit = (fabs(vel.x) > 250.0);
+        CGFloat adx = fabs(finalDX);
+        BOOL horizontalOverall = (fabs(dy) < adx * 1.0);
+        if (mode == 1 && st == UIGestureRecognizerStateEnded && target >= 0 && horizontalOverall && adx > 0.0) {
+            commit = (adx >= 72.0);
+            if (!commit && adx >= 42.0) {
+                CGPoint vel = [pan velocityInView:win ?: gestureView];
+                CGFloat vdir = (finalDX < 0.0) ? -vel.x : vel.x;
+                commit = (vdir > 450.0 && fabs(vel.x) > fabs(vel.y) * 1.8);
             }
         }
 
+                gVFPanTargetCard = nil;
         gVFPanActive = NO;
         if (mode == 1) gVFLastPanEnd = CFAbsoluteTimeGetCurrent();
         VFRestorePanScroll();                 // unfreeze the grid scroll
@@ -1970,9 +1038,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         gVFPanIdx = -1; gVFPanMode = 0;
 
         if (commit) {
-            // Drop the overlay, unhide the real card + header, then SpringBoard's native
-            // delete animation runs from the card's real position.
-            [ov removeFromSuperview];
+            // vgrid10: restore the real card/header and delete its captured display
+            // item IMMEDIATELY in this same runloop (so the grid relayouts at once and
+            // the next swipe can start without waiting). The captured overlay then
+            // flies offscreen independently; its completion only removes itself and
+            // never touches recycled card/header views.
+            id killItem = VFCardDisplayItemAtIndex(target);
             if (card) {
                 card.alpha = (cardAlpha > 0.01) ? cardAlpha : 1.0;
                 card.layer.opacity = 1.0f;
@@ -1981,8 +1052,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                 hdr.alpha = (hdrAlpha > 0.01) ? hdrAlpha : 1.0;
                 hdr.layer.opacity = 1.0f;
             }
-            
-            VFKillCardAtIndex(target);
+            BOOL ok = VFKillCardItem(killItem);
+                        if (ov && win) {
+                objc_setAssociatedObject(ov, "VFlowExitOverlay", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                __weak UIView *wov = ov;
+                CGFloat screenW = win.bounds.size.width;
+                // vgrid13: fly the exit overlay fully off-screen (not just past its
+                // centre) and fade it out. The old path left the card half-visible at
+                // alpha 0.88 for the 0.16s flight -> faint ghost on rapid deletes.
+                CGFloat outX = (finalDX < 0.0)
+                    ? (-ov.bounds.size.width - 40.0)
+                    : (screenW + ov.bounds.size.width + 40.0);
+                CGPoint outC = CGPointMake(outX, gVFPanHomeCenter.y);
+                [UIView animateWithDuration:0.16 delay:0.0
+                                    options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState)
+                                 animations:^{
+                    wov.center = outC;
+                    wov.transform = CGAffineTransformMakeScale(0.94, 0.94);
+                    wov.alpha = 0.0;
+                } completion:^(BOOL finished) {
+                    [wov removeFromSuperview];
+                }];
+            } else if (ov) {
+                [ov removeFromSuperview];
+            }
             return;
         }
         if (mode == 1) {
@@ -1996,12 +1089,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                 __weak UIView *wov = ov;
                 __weak UIView *wcard = card;
                 __weak UIView *whdr = hdr;
-                [UIView animateWithDuration:0.18 delay:0.0
+                [UIView animateWithDuration:0.22 delay:0.0
                                     options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState)
                                  animations:^{
                     wov.center = home;
                     wov.transform = CGAffineTransformIdentity;
                     wov.alpha = 1.0;
+                    wov.layer.shadowOpacity = 0.32f;
                 } completion:^(BOOL finished) {
                     // Only the return that still owns the globals may finish: a new drag
                     // on the same card may have taken over (otherwise we would unhide the
@@ -2044,10 +1138,466 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 
     if (st == UIGestureRecognizerStateFailed) {
+        gVFPanTargetCard = nil;
         VFCancelPanOverlay();
     }
 }
 @end
+
+#pragma mark - Clear-all button (vgrid17: single ✕, no gear / no memory HUD)
+
+static NSMutableArray *gVFClearPendingItems = nil;
+static NSInteger gVFClearPendingIndex = 0;
+static __weak id gVFClearPendingCoord = nil;
+static NSMutableArray *gVFClearPendingBundleIDs = nil;
+static NSInteger gVFClearPendingBundleIndex = 0;
+static __weak id gVFClearPendingKiller = nil;
+static SEL gVFClearBulkSelector = NULL;
+static void VFClearKillNext(void);
+static void VFClearBulkNext(void);
+static BOOL VFClearSwitcherOnScreen(UIView *root);
+
+static void VFHUDSettingsTapped(void);
+static void VFHUDSettingChanged(NSInteger tag, BOOL isOn);
+
+@interface VFClearTarget : NSObject
+- (void)clearTapped;
+- (void)gearTapped;
+- (void)settingChanged:(UISwitch *)sw;
+@end
+
+@implementation VFClearTarget
+- (void)clearTapped {
+    VFClearAllApps();
+}
+- (void)gearTapped {
+    VFHUDSettingsTapped();
+}
+- (void)settingChanged:(UISwitch *)sw {
+    VFHUDSettingChanged(sw.tag, sw.isOn);
+}
+@end
+
+// vgrid20: borrow QuickAppsKill's host = SBAppSwitcherScrollView.superview, so the ✕
+// lives inside the switcher's own view tree and leaves with it (no watchdog needed).
+static UIView *VFClearAnchorView(UIView *root) {
+    UIView *cap = gVFClearAnchorWeak;
+    if (cap) return cap;
+    if (!root) return nil;
+    UIView *found = nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    NSUInteger guard = 0;
+    while (stack.count && guard++ < 1200) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([NSStringFromClass([v class]) isEqualToString:@"SBAppSwitcherScrollView"]) {
+            found = v;
+            break;
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    if (found && found.superview) return found.superview;
+    return root;
+}
+
+// vgrid20: clear all running apps through SpringBoard's own bulk API
+// `_deleteAppLayoutsMatchingBundleIdentifier:` (same API QuickAppsKill uses), then
+// dismiss the switcher like before. Falls back to per-item deletion if missing.
+static void VFClearAllApps(void) {
+    if (gClearing) return;
+    id coord = VFCoordinator();
+    if (!coord) return;
+    gClearing = YES;
+    gVFClearDismissed = YES;
+    VFHideHUD();
+    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
+    NSArray *layouts = nil;
+    if ([coord respondsToSelector:rsel]) {
+        id obj = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
+        if ([obj isKindOfClass:[NSArray class]]) layouts = (NSArray *)obj;
+    }
+    // collect unique bundle identifiers, keeping layout order
+    NSMutableArray *bundleIDs = [NSMutableArray array];
+    NSMutableArray *items = [NSMutableArray array];
+    for (id layout in layouts) {
+        SEL isel = NSSelectorFromString(@"allItems");
+        if (![layout respondsToSelector:isel]) continue;
+        id allObj = ((id (*)(id, SEL))objc_msgSend)(layout, isel);
+        if (![allObj isKindOfClass:[NSArray class]]) continue;
+        NSArray *arr = (NSArray *)allObj;
+        for (id it in arr) {
+            if (it && ![items containsObject:it]) [items addObject:it];
+        }
+        id first = arr.firstObject;
+        NSString *bid = nil;
+        if (first) {
+            SEL bsel = NSSelectorFromString(@"bundleIdentifier");
+            if ([first respondsToSelector:bsel]) bid = ((id (*)(id, SEL))objc_msgSend)(first, bsel);
+            else bid = VFLayoutBundleID(first);
+        }
+        if ([bid isKindOfClass:[NSString class]] && bid.length > 0 && ![bundleIDs containsObject:bid])
+            [bundleIDs addObject:bid];
+    }
+    SEL bulkSel = NSSelectorFromString(@"_deleteAppLayoutsMatchingBundleIdentifier:");
+    id killer = nil;
+    if ([coord respondsToSelector:bulkSel]) {
+        killer = coord;
+    } else {
+        Class vcCls = NSClassFromString(@"SBMainSwitcherViewController");
+        id vc = nil;
+        if (vcCls && [vcCls respondsToSelector:@selector(sharedInstance)])
+            vc = ((id (*)(id, SEL))objc_msgSend)(vcCls, @selector(sharedInstance));
+        if (vc && [vc respondsToSelector:bulkSel]) killer = vc;
+    }
+    if (killer && bundleIDs.count > 0) {
+                // vgrid21: stagger one app every 0.05s (keeps the old nice sequential clear
+        // animation) then dismiss the switcher with its native animated exit.
+        gVFClearPendingKiller = killer;
+        gVFClearBulkSelector = bulkSel;
+        gVFClearPendingBundleIDs = bundleIDs;
+        gVFClearPendingBundleIndex = 0;
+        gVFClearPendingCoord = coord;
+        VFClearBulkNext();
+        return;
+    }
+    // fallback: legacy per-item delete with small delay
+        gVFClearPendingCoord = coord;
+    gVFClearPendingItems = items;
+    gVFClearPendingIndex = 0;
+    VFClearKillNext();
+}
+
+static void VFClearBulkNext(void) {
+    id coord = gVFClearPendingCoord;
+    if (!coord) { gClearing = NO; return; }
+    id killer = gVFClearPendingKiller;
+    if (!killer || !gVFClearBulkSelector ||
+        !gVFClearPendingBundleIDs || gVFClearPendingBundleIndex >= (NSInteger)gVFClearPendingBundleIDs.count) {
+        gVFClearPendingBundleIDs = nil;
+        gVFClearPendingBundleIndex = 0;
+        gVFClearPendingKiller = nil;
+        gVFClearPendingCoord = nil;
+        SEL ds = NSSelectorFromString(@"dismissMainSwitcherNoninteractivelyAnimated:");
+        if ([coord respondsToSelector:ds]) {
+            @try { ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, ds, YES); } @catch (__unused NSException *e) {}
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            gClearing = NO;
+        });
+        return;
+    }
+    id bid = gVFClearPendingBundleIDs[(NSUInteger)gVFClearPendingBundleIndex];
+    gVFClearPendingBundleIndex += 1;
+    @try { ((void (*)(id, SEL, id))objc_msgSend)(killer, gVFClearBulkSelector, bid); } @catch (__unused NSException *e) {}
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        VFClearBulkNext();
+    });
+}
+
+static void VFClearKillNext(void) {
+    id coord = gVFClearPendingCoord;
+    if (!coord) { gClearing = NO; return; }
+    if (!gVFClearPendingItems || gVFClearPendingIndex >= (NSInteger)gVFClearPendingItems.count) {
+        gVFClearPendingItems = nil;
+        gVFClearPendingIndex = 0;
+        gVFClearPendingCoord = nil;
+        SEL ds = NSSelectorFromString(@"dismissMainSwitcherNoninteractivelyAnimated:");
+        if ([coord respondsToSelector:ds]) {
+            @try { ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, ds, YES); } @catch (__unused NSException *e) {}
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            gClearing = NO;
+        });
+        return;
+    }
+    id item = gVFClearPendingItems[(NSUInteger)gVFClearPendingIndex];
+    gVFClearPendingIndex += 1;
+    SEL delSel = NSSelectorFromString(@"deleteAppLayoutForDisplayItem:");
+    if ([coord respondsToSelector:delSel]) {
+        @try { ((void (*)(id, SEL, id))objc_msgSend)(coord, delSel, item); } @catch (__unused NSException *e) {}
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        VFClearKillNext();
+    });
+}
+
+static UIButton *VFEnsureClearButton(UIView *root) {
+    UIView *host = VFClearAnchorView(root);
+    if (!host) return nil;
+    if (gVFClearButton && gVFClearButton.superview == host) {
+        [host bringSubviewToFront:gVFClearButton];
+        return gVFClearButton;
+    }
+    if (gVFClearButton) { [gVFClearButton removeFromSuperview]; gVFClearButton = nil; }
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.94];
+    btn.layer.cornerRadius = 20.0;
+    btn.layer.shadowColor = [UIColor blackColor].CGColor;
+    btn.layer.shadowOpacity = 0.18;
+    btn.layer.shadowRadius = 8.0;
+    btn.layer.shadowOffset = CGSizeMake(0.0, 2.0);
+    UIImage *xmark = [UIImage systemImageNamed:@"xmark"
+                             withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17.0
+                                                                                                       weight:UIImageSymbolWeightSemibold]];
+    if (xmark) {
+        [btn setImage:xmark forState:UIControlStateNormal];
+        btn.tintColor = [UIColor colorWithWhite:0.12 alpha:1.0];
+    } else {
+        [btn setTitle:@"✕" forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor colorWithWhite:0.12 alpha:1.0] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
+    }
+    btn.accessibilityLabel = @"清后台";
+    btn.exclusiveTouch = NO;
+    static VFClearTarget *target = nil;
+    if (!target) target = [[VFClearTarget alloc] init];
+    [btn addTarget:target action:@selector(clearTapped) forControlEvents:UIControlEventTouchUpInside];
+    gVFClearButton = btn;
+    [host addSubview:btn];
+    [host bringSubviewToFront:btn];
+    return btn;
+}
+
+// Build gear + memory label + settings panel once and attach to the same anchor host
+// the ✕ uses (SBAppSwitcherScrollView.superview). All positions are computed in root
+// (switcher) coordinates and converted into the anchor's coordinates.
+static UIView *VFEnsureHUDViews(UIView *root) {
+    UIView *host = VFClearAnchorView(root);
+    if (!host) return nil;
+    static VFClearTarget *target = nil;
+    if (!target) target = [[VFClearTarget alloc] init];
+
+    if (!gVFGearButton || gVFGearButton.superview != host) {
+        for (UIView *v in @[gVFMemoryLabel ?: [NSNull null], gVFGearButton ?: [NSNull null],
+                            gVFSettingsView ?: [NSNull null], gVFClearButton ?: [NSNull null]]) {
+            if ([v isKindOfClass:[UIView class]]) [(UIView *)v removeFromSuperview];
+        }
+        gVFMemoryLabel = nil; gVFGearButton = nil; gVFSettingsView = nil;
+        gVFMemorySwitch = nil; gVFClearSwitch = nil; gVFHintLabel = nil;
+        gVFSettingsShown = NO;
+
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+        label.backgroundColor = [UIColor clearColor];
+        label.textColor = [UIColor whiteColor];
+        label.font = [UIFont monospacedDigitSystemFontOfSize:15.0 weight:UIFontWeightSemibold];
+        label.textAlignment = NSTextAlignmentRight;
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.8;
+        label.userInteractionEnabled = NO;
+        label.layer.shadowColor = [UIColor blackColor].CGColor;
+        label.layer.shadowOpacity = 0.7;
+        label.layer.shadowRadius = 3.0;
+        label.layer.shadowOffset = CGSizeMake(0.0, 1.0);
+        label.text = VFMemoryString();
+        label.hidden = YES;
+        objc_setAssociatedObject(label, "VFlowHUD", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        gVFMemoryLabel = label;
+
+        UIButton *gear = [UIButton buttonWithType:UIButtonTypeCustom];
+        gear.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
+        gear.layer.cornerRadius = 15.0;
+        UIImage *gimg = [UIImage systemImageNamed:@"gearshape.fill"
+                                  withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15.0
+                                                                                                            weight:UIImageSymbolWeightMedium]];
+        if (gimg) {
+            [gear setImage:gimg forState:UIControlStateNormal];
+            gear.tintColor = [UIColor whiteColor];
+        } else {
+            [gear setTitle:@"⚙" forState:UIControlStateNormal];
+            [gear setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        }
+        gear.accessibilityLabel = @"VFlow 设置";
+        [gear addTarget:target action:@selector(gearTapped) forControlEvents:UIControlEventTouchUpInside];
+        gear.hidden = YES;
+        objc_setAssociatedObject(gear, "VFlowHUD", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        gVFGearButton = gear;
+
+        UIView *sv = [[UIView alloc] initWithFrame:CGRectZero];
+        sv.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
+        sv.layer.cornerRadius = 14.0;
+        sv.layer.masksToBounds = YES;
+        sv.hidden = YES;
+        objc_setAssociatedObject(sv, "VFlowHUD", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        gVFSettingsView = sv;
+
+        NSArray *titles = @[@"显示右上角内存文字", @"显示底部 ✕ 清空按钮"];
+        for (int i = 0; i < 2; i++) {
+            UILabel *l = [[UILabel alloc] initWithFrame:CGRectZero];
+            l.text = titles[i];
+            l.textColor = [UIColor whiteColor];
+            l.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+            l.tag = 201 + i;
+            [sv addSubview:l];
+            UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
+            sw.tag = 101 + i;
+            sw.onTintColor = [UIColor systemGreenColor];
+            [sw addTarget:target action:@selector(settingChanged:) forControlEvents:UIControlEventValueChanged];
+            [sv addSubview:sw];
+            if (i == 0) gVFMemorySwitch = sw;
+            else gVFClearSwitch = sw;
+        }
+
+        UILabel *hint = [[UILabel alloc] initWithFrame:CGRectZero];
+        hint.text = @"改完立即生效 · 点齿轮关闭";
+        hint.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
+        hint.font = [UIFont systemFontOfSize:11.0];
+        hint.numberOfLines = 2;
+        hint.textAlignment = NSTextAlignmentCenter;
+        [sv addSubview:hint];
+        gVFHintLabel = hint;
+
+        for (UIView *v in @[label, gear, sv]) [host addSubview:v];
+    }
+    return host;
+}
+
+static void VFLayoutHUD(UIView *host) {
+    if (!host || !host.window) return;
+    UIView *sv = VFClearAnchorView(host);
+    if (!sv) return;
+    CGFloat W = host.bounds.size.width;
+    CGFloat H = host.bounds.size.height;
+    if (W < 1.0 || H < 1.0) return;
+
+    CGFloat safeTop = gVFSafeTopInset;
+    if (safeTop < 1.0) {
+        if (@available(iOS 11.0, *)) {
+            safeTop = host.safeAreaInsets.top;
+            if (safeTop < 1.0 && host.window) safeTop = host.window.safeAreaInsets.top;
+        }
+    }
+    CGFloat topY = (safeTop > 20.5) ? (safeTop + 6.0) : 22.0;
+
+    #define VF_SET_ROOT_FRAME(v, rect) do { \
+        CGRect _r = [host convertRect:(rect) toView:sv]; \
+        UIView *_v = (v); \
+        if (!CGRectEqualToRect(_v.frame, _r)) _v.frame = _r; \
+    } while (0)
+
+    if (gVFGearButton) {
+        CGFloat gearS = 32.0;
+        VF_SET_ROOT_FRAME(gVFGearButton, CGRectMake(W - 10.0 - gearS, topY, gearS, gearS));
+    }
+    if (gVFMemoryLabel) {
+        CGFloat labelW = 170.0, labelH = 21.0;
+        VF_SET_ROOT_FRAME(gVFMemoryLabel, CGRectMake(W - 12.0 - 32.0 - 6.0 - labelW, topY + 5.0, labelW, labelH));
+    }
+    if (gVFClearButton) {
+        CGFloat d = 40.0;
+        VF_SET_ROOT_FRAME(gVFClearButton, CGRectMake((W - d) * 0.5, H - d - 16.0, d, d));
+    }
+    if (gVFSettingsView) {
+        CGFloat swW = MIN(310.0, W - 28.0);
+        CGFloat swH = 148.0;
+        VF_SET_ROOT_FRAME(gVFSettingsView, CGRectMake((W - swW) * 0.5, topY + 30.0, swW, swH));
+        for (int i = 0; i < 2; i++) {
+            UIView *l = [gVFSettingsView viewWithTag:201 + i];
+            UIView *sw = [gVFSettingsView viewWithTag:101 + i];
+            CGFloat rowY = 16.0 + (CGFloat)i * 48.0;
+            l.frame = CGRectMake(16.0, rowY, swW - 16.0 - 60.0 - 12.0, 31.0);
+            sw.frame = CGRectMake(swW - 16.0 - 51.0, rowY, 51.0, 31.0);
+        }
+        if (gVFHintLabel) gVFHintLabel.frame = CGRectMake(8.0, 112.0, swW - 16.0, 24.0);
+    }
+    #undef VF_SET_ROOT_FRAME
+
+    if (gVFMemoryLabel && !gVFMemoryLabel.hidden) [sv bringSubviewToFront:gVFMemoryLabel];
+    if (gVFGearButton && !gVFGearButton.hidden) [sv bringSubviewToFront:gVFGearButton];
+    if (gVFClearButton && !gVFClearButton.hidden) [sv bringSubviewToFront:gVFClearButton];
+    if (gVFSettingsView && !gVFSettingsView.hidden) [sv bringSubviewToFront:gVFSettingsView];
+}
+
+static void VFRefreshMemoryLabel(void) {
+    if (!gVFMemoryLabel || gVFMemoryLabel.hidden) return;
+    NSString *text = VFMemoryString();
+    if (![gVFMemoryLabel.text isEqualToString:text]) gVFMemoryLabel.text = text;
+}
+
+static void VFHUDSettingsTapped(void) {
+    if (!gVFGearButton || gVFGearButton.hidden) return;
+    gVFSettingsShown = !gVFSettingsShown;
+    if (gVFMemorySwitch) gVFMemorySwitch.on = gShowMemory;
+    if (gVFClearSwitch) gVFClearSwitch.on = gShowClear;
+    VFClearSyncVisibility(gVFHostView, @"gear");
+    VFLayoutHUD(gVFHostView);
+}
+
+static void VFHUDSettingChanged(NSInteger tag, BOOL isOn) {
+    if (tag == 101) gShowMemory = isOn;
+    else if (tag == 102) gShowClear = isOn;
+    VFSavePrefs();
+        VFClearSyncVisibility(gVFHostView, @"setting");
+    VFLayoutHUD(gVFHostView);
+}
+
+static void VFHideHUD(void) {
+    if (gVFClearButton) { gVFClearButton.hidden = YES; gVFClearButton.enabled = NO; }
+    if (gVFMemoryLabel) gVFMemoryLabel.hidden = YES;
+    if (gVFGearButton) gVFGearButton.hidden = YES;
+    if (gVFSettingsView) gVFSettingsView.hidden = YES;
+    gVFSettingsShown = NO;
+}
+
+// explicit "we are leaving the switcher" hide (cheap, no polling).
+static void VFClearHideForLeave(void) {
+    gVFClearDismissed = YES;
+    gVFClearPresented = NO;
+    VFHideHUD();
+}
+
+// Purely visual check: host/window visible + apps present. Event-driven only (no timer).
+static BOOL VFClearSwitcherOnScreen(UIView *root) {
+    UIView *host = root ?: gVFHostView;
+    if (!host) return NO;
+    UIWindow *w = host.window;
+    if (!w || w.hidden || w.alpha < 0.05) return NO;
+    if (host.hidden || host.alpha < 0.05) return NO;
+    return VFRecentAppCount() > 0;
+}
+
+// Returns YES when p (in root coordinates) falls on any visible VFlow HUD control.
+static BOOL VFPointInHUD(UIView *root, CGPoint p) {
+    if (!root) return NO;
+    for (UIView *v in @[gVFGearButton ?: [NSNull null], gVFMemoryLabel ?: [NSNull null],
+                        gVFMemoryLabel ? gVFSettingsView ?: [NSNull null] : [NSNull null],
+                        gVFClearButton ?: [NSNull null]]) {
+        if (![v isKindOfClass:[UIView class]]) continue;
+        UIView *hv = (UIView *)v;
+        if (hv.hidden || !hv.window) continue;
+        if (![hv isDescendantOfView:root] && hv != root) continue;
+        CGRect r = [hv convertRect:hv.bounds toView:root];
+        if (CGRectContainsPoint(CGRectInset(r, -3.0, -3.0), p)) return YES;
+    }
+    return NO;
+}
+
+static void VFClearSyncVisibility(UIView *root, NSString *why) {
+    UIView *hv = root ?: gVFHostView;
+    if (!hv) return;
+    BOOL onScreen = VFClearSwitcherOnScreen(hv);
+    BOOL baseWant = (gEnabled && gVFNativeGrid && gVFVerticalGrid && !gVFExiting && !gClearing &&
+                     !gVFClearDismissed && gVFClearPresented && onScreen);
+    if (baseWant) {
+        BOOL wasHidden = (!gVFGearButton || gVFGearButton.hidden);
+        gVFClearDismissed = NO;
+        VFEnsureHUDViews(hv);
+        if (gShowClear && VFEnsureClearButton(hv)) { /* ✕ */ }
+        if (gVFClearButton) {
+            gVFClearButton.hidden = !gShowClear;
+            gVFClearButton.enabled = gShowClear;
+        }
+        if (gVFMemoryLabel) {
+            gVFMemoryLabel.hidden = !gShowMemory;
+            if (gShowMemory) VFRefreshMemoryLabel();
+        }
+        if (gVFGearButton) gVFGearButton.hidden = NO;
+        if (gVFSettingsView) gVFSettingsView.hidden = !gVFSettingsShown;
+        VFLayoutHUD(hv);
+    } else {
+        BOOL wasVisible = (gVFGearButton && !gVFGearButton.hidden);
+        VFHideHUD();
+    }
+}
 
 #pragma mark - Modifier / scroll-view helpers
 
@@ -2100,9 +1650,12 @@ static VFLayout VFLayoutFromModifier(SBMixedGridSwitcherModifier *m) {
     return VFLayoutMake(VFModifierCount(m), b, hh, gVFNativeScale);
 }
 
+// vgrid1: read the live vertical scroll offset from SpringBoard's own scroll view.
 static CGFloat VFCurrentOffsetY(SBMixedGridSwitcherModifier *m) {
+    if (!gVFVerticalGrid) return 0.0;
     if ([m respondsToSelector:@selector(scrollViewContentOffset)]) {
-        return [m scrollViewContentOffset].y;
+        CGPoint p = [m scrollViewContentOffset];
+        return p.y;
     }
     return 0.0;
 }
@@ -2144,8 +1697,8 @@ static NSRange VFVisibleRangeForOffset(SBMixedGridSwitcherModifier *m, CGPoint o
 
 static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
     if (!sv) return NO;
-    if (gVFTrollPadGrid || gVFInNativeToApp || gVFNativeHomeExit) return NO;
-    if (VFIsHUDView(sv)) return NO;            // HUD's own debug UITextView lives under the switcher host
+    if (gVFNativeGrid && !gVFVerticalGrid) return NO;
+    if (gVFExiting) return NO;
     if (VFViewIsInCard(sv, nil)) return NO;    // scroll views inside a card snapshot are not the grid
     Class sc = NSClassFromString(@"SBAppSwitcherScrollView");
     if (sc && [sv isKindOfClass:sc]) return YES;
@@ -2160,47 +1713,15 @@ static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
     return NO;
 }
 
-static void VFConfigureSwitcherScrollView(UIScrollView *sv) {
-    if (gVFTrollPadGrid) return;
-    if (!sv || gVFExiting) return;
-    if (sv.pagingEnabled != NO) sv.pagingEnabled = NO;
-    if (sv.alwaysBounceVertical != YES) sv.alwaysBounceVertical = YES;
-    if (sv.alwaysBounceHorizontal != NO) sv.alwaysBounceHorizontal = NO;
-    if (sv.showsVerticalScrollIndicator != NO) sv.showsVerticalScrollIndicator = NO;
-    if (sv.showsHorizontalScrollIndicator != NO) sv.showsHorizontalScrollIndicator = NO;
-    if (sv.scrollEnabled != YES) sv.scrollEnabled = YES;
-    if (sv.directionalLockEnabled != YES) sv.directionalLockEnabled = YES;
-    if (!UIEdgeInsetsEqualToEdgeInsets(sv.contentInset, UIEdgeInsetsZero)) {
-        sv.contentInset = UIEdgeInsetsZero;
-    }
-
+// vgrid1: grid content height = rows * rowPitch + insets.
+static CGSize VFGridContentSize(void) {
     CGRect b = [UIScreen mainScreen].bounds;
     NSUInteger count = gVFCachedCount;
-    if (count == 0) return;
+    if (count == 0) return b.size;
     VFLayout L = VFLayoutMake(count, b, 26.0, gVFNativeScale);
-    CGSize want = CGSizeMake(L.bounds.size.width, L.contentH);
-    if (fabs(sv.contentSize.width - want.width) > 0.5 || fabs(sv.contentSize.height - want.height) > 0.5) {
-        sv.contentSize = want;
-        
-    }
-    if (fabs(sv.contentOffset.x) > 0.5) {
-        CGPoint p = sv.contentOffset;
-        p.x = 0.0;
-        sv.contentOffset = p;
-    }
+    return CGSizeMake(L.bounds.size.width, L.contentH);
 }
 
-static void VFConfigureScrollViewsInView(UIView *v, int depth) {
-    if (!v || depth > 8) return;
-    if (VFIsHUDView(v)) return;
-    if ([v isKindOfClass:[UIScrollView class]]) {
-        UIScrollView *sv = (UIScrollView *)v;
-        if (VFIsSwitcherScrollView(sv)) VFConfigureSwitcherScrollView(sv);
-    }
-    for (UIView *sub in v.subviews) {
-        VFConfigureScrollViewsInView(sub, depth + 1);
-    }
-}
 
 #pragma mark - Layout settings helpers
 
@@ -2246,30 +1767,24 @@ static double SpacingMultiplier(BOOL vertical) {
     return %orig;
 }
 - (double)gridSwitcherPageScale {
-    if (gVFTrollPadGrid) return 0.35;
     return %orig;
 }
 - (double)appExposeNonFloatingSingleRowScale { return SettingsScaledAppExposeValue(%orig); }
 - (double)appExposeNonFloatingDoubleRowScale { return SettingsScaledAppExposeValue(%orig); }
 - (double)appExposeFloatingDoubleRowScale { return SettingsScaledAppExposeValue(%orig); }
 - (double)gridSwitcherHorizontalInterpageSpacingPortrait {
-    if (gVFTrollPadGrid) return 26.0;
     double value = %orig; if (gEnabled) value *= SpacingMultiplier(NO); return value;
 }
 - (double)gridSwitcherVerticalNaturalSpacingPortrait {
-    if (gVFTrollPadGrid) return 42.0;
     double value = %orig; if (gEnabled) value *= SpacingMultiplier(YES); return value;
 }
 - (double)gridSwitcherHorizontalInterpageSpacingLandscape {
-    if (gVFTrollPadGrid) return 10.0;
     double value = %orig; if (gEnabled) value *= SpacingMultiplier(NO); return value;
 }
 - (double)gridSwitcherVerticalNaturalSpacingLandscape {
-    if (gVFTrollPadGrid) return 40.0;
     double value = %orig; if (gEnabled) value *= SpacingMultiplier(YES); return value;
 }
 - (double)spacingBetweenLeadingEdgeAndIcon {
-    if (gVFTrollPadGrid) return 8.0;
     double value = %orig;
     if (gEnabled) return MIN(value, 8.0);
     return value;
@@ -2287,7 +1802,62 @@ static double SpacingMultiplier(BOOL vertical) {
 %end
 
 // ---- Native grid modifier hooks (vertical continuous grid) ----
+
+// vgrid13: swallow the native grid swipe-up-to-kill. On the iPad mixed grid an
+// up-swipe on a card lifts it and closes the app through handleSwipeToKillEvent:.
+// VFlow replaces that with left/right swipe-to-delete, so block the event at the
+// modifier base class. handleScrollEvent: (the outer vertical scroll) is untouched,
+// so the deck still scrolls while cards no longer lift / up-swipe-kill.
+%hook SBSwitcherModifier
+- (id)handleSwipeToKillEvent:(id)event {
+    if (gEnabled && gVFNativeGrid && gVFVerticalGrid && !gVFExiting) {
+        return nil;
+    }
+    return %orig;
+}
+%end
+
+// The mixed-grid modifier forwards swipe-to-kill to its internal grid modifier
+// (SBGridSwitcherModifier), which overrides handleSwipeToKillEvent: and drives the
+// card lift / scale while the finger moves up. Block it there too; the outer
+// vertical scroll (handleScrollEvent:) stays untouched.
+%hook SBGridSwitcherModifier
+- (id)handleSwipeToKillEvent:(id)event {
+    if (gEnabled && gVFNativeGrid && gVFVerticalGrid && !gVFExiting) {
+        return nil;
+    }
+    return %orig;
+}
+%end
+
+// vgrid15: SBSwipeToKillSwitcherModifier is the modifier that actually drives the
+// card lift/scale while the finger moves up. It overrides handleSwipeToKillEvent:
+// (holds _progress/_translation/_isDragging and updates frameForIndex:/scaleForIndex:),
+// so the base-class and SBGridSwitcherModifier hooks never saw the real event path.
+// Return nil here so the card stays put; the outer vertical scroll is untouched.
+%hook SBSwipeToKillSwitcherModifier
+- (id)handleSwipeToKillEvent:(id)event {
+    if (gEnabled && gVFNativeGrid && gVFVerticalGrid && !gVFExiting) {
+        return nil;
+    }
+    return %orig;
+}
+%end
+
 %hook SBMixedGridSwitcherModifier
+
+// vgrid13: neuter the native grid swipe-up-to-kill. A huge kill threshold means the
+// up-swipe never reaches "kill", and rubberband=NO stops the card from lifting and
+// tracking the finger. Left/right swipe-to-delete (VFlow) takes over instead.
+- (double)minimumTranslationToKillIndex:(unsigned long long)index {
+    if (gEnabled && gVFVerticalGrid) return 1.0e9;
+    return %orig;
+}
+
+- (BOOL)isIndexRubberbandableForSwipeToKill:(unsigned long long)index {
+    if (gEnabled && gVFVerticalGrid) return NO;
+    return %orig;
+}
 
 - (double)_cardCornerRadiusInSwitcher {
     if (gEnabled) return cornerRadius;
@@ -2295,12 +1865,12 @@ static double SpacingMultiplier(BOOL vertical) {
 }
 
 - (double)scaleForIndex:(unsigned long long)index {
-    if (gEnabled && !gVFTrollPadGrid) return gVFNativeScale;
+    if (gEnabled && gVFVerticalGrid) return gVFNativeScale;
     return %orig(index);
 }
 
 - (CGRect)frameForIndex:(unsigned long long)index {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(index);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(index);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return CGRectZero;
     CGFloat oy = VFCurrentOffsetY(self);
@@ -2312,14 +1882,14 @@ static double SpacingMultiplier(BOOL vertical) {
 }
 
 - (CGRect)scaledFrameForIndex:(unsigned long long)index {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(index);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(index);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return CGRectZero;
     return VFCellFrame(L, (NSUInteger)index, VFCurrentOffsetY(self));
 }
 
 - (CGRect)_frameForIndex:(unsigned long long)index applyScrollViewContentOffset:(BOOL)apply {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(index, apply);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(index, apply);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return CGRectZero;
     CGFloat oy = apply ? VFCurrentOffsetY(self) : 0.0;
@@ -2327,43 +1897,43 @@ static double SpacingMultiplier(BOOL vertical) {
 }
 
 - (NSRange)_visibleAppLayoutRangeForContentOffset:(CGPoint)offset {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(offset);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(offset);
     return VFVisibleRangeForOffset(self, offset);
 }
 
 - (NSRange)_visibleAppLayoutRangeForContentOffset:(CGPoint)offset lastVisibleIndex:(unsigned long long)last {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(offset, last);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(offset, last);
     return VFVisibleRangeForOffset(self, offset);
 }
 
 - (NSRange)rangeOfVisibleAppLayouts {
-    if (!gEnabled || gVFTrollPadGrid) return %orig;
+    if (!gEnabled || !gVFVerticalGrid) return %orig;
     return VFVisibleRangeForOffset(self, CGPointMake(0.0, VFCurrentOffsetY(self)));
 }
 
 - (BOOL)isIndexVisible:(unsigned long long)index {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(index);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(index);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return NO;
     return CGRectIntersectsRect(VFCellFrame(L, (NSUInteger)index, VFCurrentOffsetY(self)), L.bounds);
 }
 
 - (BOOL)isIndexFullyVisible:(unsigned long long)index {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(index);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(index);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count) return NO;
     return CGRectContainsRect(L.bounds, VFCellFrame(L, (NSUInteger)index, VFCurrentOffsetY(self)));
 }
 
 - (unsigned long long)_indexOfLeadingCard {
-    if (!gEnabled || gVFTrollPadGrid) return %orig;
+    if (!gEnabled || !gVFVerticalGrid) return %orig;
     NSRange r = VFVisibleRangeForOffset(self, CGPointMake(0.0, VFCurrentOffsetY(self)));
     if (r.length == 0) return 0;
     return (unsigned long long)r.location;
 }
 
 - (unsigned long long)_numberOfOffScreenTrailingFullScreenCardsForContentOffset:(CGPoint)offset {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(offset);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(offset);
     NSUInteger count = VFModifierCount(self);
     NSRange r = VFVisibleRangeForOffset(self, offset);
     if (r.length == 0) return 0;
@@ -2372,7 +1942,7 @@ static double SpacingMultiplier(BOOL vertical) {
 }
 
 - (CGPoint)contentOffsetForIndex:(unsigned long long)index alignment:(long long)alignment {
-    if (!gEnabled || gVFTrollPadGrid) return %orig(index, alignment);
+    if (!gEnabled || !gVFVerticalGrid) return %orig(index, alignment);
     VFLayout L = VFLayoutFromModifier(self);
     if (index >= L.count || L.count == 0) return CGPointZero;
     CGRect cell = VFCellFrame(L, (NSUInteger)index, 0.0);
@@ -2391,22 +1961,106 @@ static double SpacingMultiplier(BOOL vertical) {
     return CGPointMake(0.0, y);
 }
 
+- (CGSize)_contentSize {
+    if (gEnabled && gVFVerticalGrid) {
+        VFLayout L = VFLayoutFromModifier(self);
+        return CGSizeMake(L.bounds.size.width, L.contentH);
+    }
+    return %orig;
+}
+
 %end
 
-// ---- Scroll view hooks (vertical continuous scrolling) ----
+// vgrid1: SpringBoard's grid->Home transition flies cards sideways using a
+// horizontal distance calculation (numberOfRows:1). For a vertical grid that
+// leaves columns stranded at the end of the transition. Delegate geometry to
+// the live vertical grid and move the final frame down offscreen instead.
+%hook SBMixedGridToHomeSwitcherModifier
+
+- (CGRect)frameForIndex:(unsigned long long)index {
+    if (!gEnabled || !gVFVerticalGrid) return %orig(index);
+    id me = (id)self;
+    unsigned long long phase = 0;
+    SEL phSel = NSSelectorFromString(@"transitionPhase");
+    if ([me respondsToSelector:phSel])
+        phase = ((unsigned long long (*)(id, SEL))objc_msgSend)(me, phSel);
+    long long dir = 0;
+    @try { dir = [[me valueForKey:@"direction"] longLongValue]; } @catch (__unused NSException *e) { dir = 0; }
+
+    // vgrid3: dir==1 is SpringBoard's own Home->grid opening transition. Let the
+    // original implementation run (it queries our vertical SBMixedGrid child and
+    // applies the native home->grid entrance offset). Overriding it returned the
+    // final grid frame for both prepare and update phases, so the cards appeared
+    // already in place and the Home-button open looked like an instant pop.
+    if (dir != 0) {
+        CGRect r = %orig(index);
+        static double sLastOpenLog = 0.0;
+        double now = CFAbsoluteTimeGetCurrent();
+        if (now - sLastOpenLog > 0.25) {
+            sLastOpenLog = now;
+                    }
+        return r;
+    }
+
+    // dir==0 is grid->Home exit. Keep our vertical fly-down final frame so the
+    // horizontal grid distance calculation cannot strand the side columns.
+    CGRect base = CGRectZero;
+    id gm = nil;
+    @try { gm = [me valueForKey:@"mixedGridModifier"]; } @catch (__unused NSException *e) { gm = nil; }
+    SEL txSel = NSSelectorFromString(@"performTransactionWithTemporaryChildModifier:usingBlock:");
+    if (gm && [me respondsToSelector:txSel]) {
+        __block CGRect br = CGRectZero;
+        @try {
+            ((void (*)(id, SEL, id, dispatch_block_t))objc_msgSend)(me, txSel, gm, ^{
+                br = ((CGRect (*)(id, SEL, unsigned long long))objc_msgSend)(gm, @selector(frameForIndex:), index);
+            });
+            base = br;
+        } @catch (__unused NSException *e) { base = CGRectZero; }
+    }
+    if (base.size.width < 1.0 || base.size.height < 1.0) {
+        VFLayout L = VFLayoutFromModifier((SBMixedGridSwitcherModifier *)self);
+        if (index < L.count) base = VFCardFrame(L, (NSUInteger)index, 0.0);
+    }
+    BOOL shift = (phase == 2);
+    CGFloat preY = base.origin.y;
+    if (shift && base.size.height > 1.0) {
+        CGFloat screenH = [UIScreen mainScreen].bounds.size.height;
+        if (preY + base.size.height <= 0.0) {
+            // Fully above the viewport: keep it above instead of dragging it down
+            // through the screen.
+            base.origin.y = preY - screenH;
+        } else {
+            // Scrolled rows can start above the viewport (e.g. y=-420). Adding
+            // screenH used to land them at y=247/545, leaving cards visible on the
+            // Home screen. Clamp every visible/below card to fully below screen.
+            CGFloat target = preY + screenH + 20.0;
+            CGFloat minOffscreen = screenH + 24.0;
+            base.origin.y = (target < minOffscreen) ? minOffscreen : target;
+        }
+    }
+    static unsigned long long sLastPhase = 999;
+    static double sLastLog = 0.0;
+    double nowLog = CFAbsoluteTimeGetCurrent();
+    if (phase != sLastPhase || nowLog - sLastLog > 0.25) {
+        sLastPhase = phase; sLastLog = nowLog;
+            }
+    return base;
+}
+
+%end
+
 static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
-    if (!sv) return NO;
-    if (gVFTrollPadGrid || gVFInNativeToApp || gVFNativeHomeExit) return NO;
-    NSString *cn = NSStringFromClass([sv class]);
-    return [cn containsString:@"Switcher"] && [cn containsString:@"ScrollView"];
+    return VFIsSwitcherScrollView(sv);
 }
 
 %hook UIScrollView
 
+// [minus-scroll] vertical scrolling removed: keep the grid scroll view locked to one
+// screen (no content overflow, no bounce, no paging, offset always zero).
+
 - (void)setContentSize:(CGSize)contentSize {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self) && gVFCachedCount > 0) {
-        VFLayout L = VFLayoutMake(gVFCachedCount, [UIScreen mainScreen].bounds, 26.0, gVFNativeScale);
-        contentSize = CGSizeMake(L.bounds.size.width, L.contentH);
+    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) {
+        contentSize = VFGridContentSize();
     }
     %orig(contentSize);
 }
@@ -2432,12 +2086,26 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 }
 
 - (void)setAlwaysBounceVertical:(BOOL)b {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) b = YES;
+    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) b = gVFVerticalGrid ? YES : NO;
     %orig(b);
 }
 
 - (void)setScrollEnabled:(BOOL)enabled {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) enabled = YES;
+    BOOL sysArg = enabled;
+    BOOL isSV = (gEnabled && VFIsSwitcherScroll(self));
+    if (isSV && gVFNativeGrid && gVFVerticalGrid && gVFClearOwnScrollWrite == 0) {
+        if ((int)sysArg != gVFClearLastSystemScrollEnabled) {
+            gVFClearLastSystemScrollEnabled = (int)sysArg;
+                        if (sysArg) {
+                gVFClearPresented = YES;
+                gVFClearDismissed = NO;
+                VFClearSyncVisibility(gVFHostView, @"system-scroll YES");
+            } else {
+                VFClearHideForLeave();
+            }
+        }
+    }
+    if (isSV && !gVFExiting) enabled = gVFVerticalGrid ? YES : NO;
     %orig(enabled);
 }
 
@@ -2450,18 +2118,25 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
     %orig;
     if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) {
         if (self.pagingEnabled) self.pagingEnabled = NO;
-        if (!self.alwaysBounceVertical) self.alwaysBounceVertical = YES;
+        if (gVFVerticalGrid) {
+            if (!self.alwaysBounceVertical) self.alwaysBounceVertical = YES;
+            if (self.scrollEnabled != YES) VFClearOwnSetScrollEnabled(self, YES);
+        } else {
+            if (self.alwaysBounceVertical) self.alwaysBounceVertical = NO;
+            if (self.scrollEnabled) VFClearOwnSetScrollEnabled(self, NO);
+        }
         if (self.alwaysBounceHorizontal) self.alwaysBounceHorizontal = NO;
         if (!UIEdgeInsetsEqualToEdgeInsets(self.contentInset, UIEdgeInsetsZero)) self.contentInset = UIEdgeInsetsZero;
-        if (fabs(self.contentOffset.x) > 0.5) {
-            CGPoint p = self.contentOffset;
-            p.x = 0.0;
-            self.contentOffset = p;
+        CGPoint p = self.contentOffset;
+        if (gVFVerticalGrid) {
+            if (fabs(p.x) > 0.5) { p.x = 0.0; self.contentOffset = p; }
+        } else {
+            if (fabs(p.x) > 0.5 || fabs(p.y) > 0.5) self.contentOffset = CGPointZero;
         }
         if (gVFCachedCount > 0) {
-            VFLayout L = VFLayoutMake(gVFCachedCount, [UIScreen mainScreen].bounds, 26.0, gVFNativeScale);
-            CGSize want = CGSizeMake(L.bounds.size.width, L.contentH);
-            if (fabs(self.contentSize.width - want.width) > 0.5 || fabs(self.contentSize.height - want.height) > 0.5) {
+            CGSize want = VFGridContentSize();
+            if (want.width > 1.0 &&
+                (fabs(self.contentSize.width - want.width) > 0.5 || fabs(self.contentSize.height - want.height) > 0.5)) {
                 self.contentSize = want;
             }
         }
@@ -2473,68 +2148,221 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 // Card containers stay inert to SpringBoard's own gestures (no lift / reorder); the only
 // pan they accept is VFlow's horizontal swipe-to-delete. Native tap recognizers inside
 // the switcher are disabled as well so our tap recognizer is the single tap authority.
-static void VFApplyVerticalDragLock(UIView *root) {
-    if (gVFTrollPadGrid) return;
-    if (!root || !gEnabled || gVFExiting) return;
+static BOOL VFIsStatusBarView(UIView *v) {
+    UIView *a = v; int hops = 0;
+    while (a && hops < 12) {
+        NSString *cn = NSStringFromClass([a class]);
+        if ([cn containsString:@"StatusBar"] || [cn containsString:@"Breadcrumb"] ||
+            [cn containsString:@"BackIndicator"]) return YES;
+        if (a == gVFHostView) break;
+        a = a.superview; hops++;
+    }
+    return NO;
+}
 
-    NSMutableSet *protectedPans = [NSMutableSet set];
-    NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
-    int visited = 0;
-    while (queue.count > 0 && visited < 1000) {
-        UIView *v = queue.lastObject; [queue removeLastObject]; visited++;
-        if (VFIsHUDView(v)) continue;
-        if ([v isKindOfClass:[UIScrollView class]] && !VFViewIsInCard(v, root)) {
-            UIGestureRecognizer *sp = ((UIScrollView *)v).panGestureRecognizer;
-            if (sp) [protectedPans addObject:[NSValue valueWithNonretainedObject:sp]];
-        }
-        for (UIView *sub in v.subviews) [queue addObject:sub];
+
+// 4.55: only mark & disable the gestures that actually fight VFlow. SpringBoard's
+// status bar tap-to-top / breadcrumb-back gestures live in the same window hierarchy
+// on some devices; blanket-disabling every outside-card recognizer (4.53) broke them.
+static void VFBlockRecognizer(UIGestureRecognizer *gr) {
+    if (!gr) return;
+    UIView *gv = gr.view;
+    if ([gv isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *sv = (UIScrollView *)gv;
+        if (gr == sv.panGestureRecognizer && VFIsSwitcherScrollView(sv)) return;
+    }
+    // vgrid16: always stamp the VFlowBlocked marker, even when the recognizer is
+    // currently disabled (a disabled recognizer used to skip the marker, so
+    // SpringBoard's later re-enable via _updateKillScrollViewEnabled brought the
+    // native swipe-up-to-kill pan straight back).
+    objc_setAssociatedObject(gr, "VFlowBlocked", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (gr.enabled) gr.enabled = NO;
+}
+
+// vgrid16: YES while the native vertical grid owns gestures (card vertical drag /
+// swipe-to-kill must stay dead; VFlow's horizontal host pan handles delete).
+static BOOL VFBlockNativeKillActive(void) {
+    return gEnabled && gVFNativeGrid && gVFVerticalGrid && !gVFExiting;
+}
+
+// vgrid16: force the item container's internal kill scroll view (the scroll view that
+// used to lift a card straight up on a vertical drag) off and stamp its pan recognizer
+// VFlowBlocked so SpringBoard cannot re-enable it.
+static void VFNeutralizeKillScrollView(id container) {
+    if (!container) return;
+    static Ivar sKillIvar = NULL;
+    static BOOL sKillLooked = NO;
+    if (!sKillLooked) {
+        sKillLooked = YES;
+        Class cls = NSClassFromString(@"SBFluidSwitcherItemContainer");
+        if (cls) sKillIvar = class_getInstanceVariable(cls, "_killScrollView");
+    }
+    if (!sKillIvar) return;
+    id sv = object_getIvar(container, sKillIvar);
+    if (!sv || ![sv isKindOfClass:[UIScrollView class]]) return;
+    UIScrollView *ksv = (UIScrollView *)sv;
+    UIGestureRecognizer *pan = ksv.panGestureRecognizer;
+    if (pan) objc_setAssociatedObject(pan, "VFlowBlocked", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (ksv.scrollEnabled) ksv.scrollEnabled = NO;
+    if (pan.enabled) pan.enabled = NO;
+    static BOOL sKillLogged = NO;
+    if (!sKillLogged) {
+        sKillLogged = YES;
+            }
+}
+
+
+// 4.53: lock a single card container immediately when it enters the window / is reused
+// while scrolling. Cards recycled during a fast scroll used to miss the idle full-tree
+// pass, keeping SpringBoard's native swipe-up-to-kill gesture alive.
+// vgrid11: one host-level horizontal pan instead of per-card pans. Per-card pans
+// changed SpringBoard's scroll/lift arbitration (grid scroll froze, single cards
+// lifted vertically). A host pan leaves the card hierarchy exactly like vgrid4.
+static void VFEnsureHostCardPan(UIView *host) {
+    if (!host || !gEnabled || gVFExiting) return;
+    if (!(gVFNativeGrid && gVFVerticalGrid)) return;
+    if (objc_getAssociatedObject(host, "VFlowHostPanInstalled")) return;
+    objc_setAssociatedObject(host, "VFlowHostPanInstalled", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleCardPan:)];
+    pan.delegate = [VFTapProxy shared];
+    pan.cancelsTouchesInView = NO;
+    pan.delaysTouchesBegan = NO;
+    pan.delaysTouchesEnded = NO;
+    pan.maximumNumberOfTouches = 1;
+    objc_setAssociatedObject(pan, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(pan, "VFlowHostPan", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [host addGestureRecognizer:pan];
     }
 
-    queue = [NSMutableArray arrayWithObject:root];
-    visited = 0;
-    int addedPans = 0, disabled = 0, disabledTaps = 0;
-    while (queue.count > 0 && visited < 1000) {
-        UIView *v = queue.lastObject; [queue removeLastObject]; visited++;
-        if (VFIsHUDView(v)) continue;
-        NSString *cn = NSStringFromClass([v class]);
-        BOOL inCard = VFViewIsInCard(v, root);
-        if (VFIsCardContainerClass(cn) && !objc_getAssociatedObject(v, "VFlowPan")) {
-            objc_setAssociatedObject(v, "VFlowPan", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleCardPan:)];
-            pan.delegate = [VFTapProxy shared];
-            pan.cancelsTouchesInView = NO;
-            objc_setAssociatedObject(pan, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            [v addGestureRecognizer:pan];
-            addedPans++;
-        }
-        if (inCard && [v isKindOfClass:[UIScrollView class]]) {
+static void VFLockSingleCard(UIView *card) {
+    BOOL nativeVertical = (gVFNativeGrid && gVFVerticalGrid);
+    if (gVFNativeGrid && !nativeVertical) return;
+    if (!card || !gEnabled || gVFExiting) return;
+    if (!nativeVertical && !objc_getAssociatedObject(card, "VFlowPan")) {
+        objc_setAssociatedObject(card, "VFlowPan", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleCardPan:)];
+        pan.delegate = [VFTapProxy shared];
+        pan.cancelsTouchesInView = NO;
+        pan.delaysTouchesBegan = NO;
+        pan.delaysTouchesEnded = NO;
+        pan.maximumNumberOfTouches = 1;
+        objc_setAssociatedObject(pan, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [card addGestureRecognizer:pan];
+    }
+    // vgrid9: own single-tap recognizer on every card container. Single tap always
+    // opens the app; it does not depend on SpringBoard's internal card tap gesture.
+    if (nativeVertical && !objc_getAssociatedObject(card, "VFlowCardTap")) {
+        objc_setAssociatedObject(card, "VFlowCardTap", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleCardTap:)];
+        tap.numberOfTapsRequired = 1;
+        tap.numberOfTouchesRequired = 1;
+        tap.delegate = [VFTapProxy shared];
+        tap.cancelsTouchesInView = NO;
+        tap.delaysTouchesBegan = NO;
+        tap.delaysTouchesEnded = NO;
+        objc_setAssociatedObject(tap, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [card addGestureRecognizer:tap];
+    }
+    NSMutableArray *q = [NSMutableArray arrayWithObject:card];
+    int visited = 0;
+    while (q.count > 0 && visited < 160) {
+        UIView *v = q.lastObject; [q removeLastObject]; visited++;
+        if (VFIsStatusBarView(v)) continue;
+        if ([v isKindOfClass:[UIScrollView class]]) {
             UIScrollView *sv = (UIScrollView *)v;
-            if (sv.scrollEnabled) { sv.scrollEnabled = NO; disabled++; }
+            if (sv.scrollEnabled) sv.scrollEnabled = NO;
         }
         for (UIGestureRecognizer *gr in v.gestureRecognizers) {
-            if ([protectedPans containsObject:[NSValue valueWithNonretainedObject:gr]]) continue;
             if (objc_getAssociatedObject(gr, "VFlowOwned")) continue;
-            if (!gr.enabled) continue;
-            if (inCard) {
-                gr.enabled = NO;
-                disabled++;
-            } else if ([gr isKindOfClass:[UITapGestureRecognizer class]]) {
-                // native blank/card tap recognizers (e.g. on SBFluidSwitcherContentView)
-                gr.enabled = NO;
-                disabledTaps++;
-            }
+            // vgrid9: disable SpringBoard's own card recognizers (including its
+            // unreliable tap recognizer); our VFlowOwned tap recognizer above handles
+            // single-tap-to-open directly.
+            // vgrid16: stamp VFlowBlocked on disabled recognizers too (they were
+            // skipped before and SpringBoard re-enabled them later).
+            VFBlockRecognizer(gr);
         }
-        for (UIView *sub in v.subviews) [queue addObject:sub];
+        for (UIView *sub in v.subviews) [q addObject:sub];
     }
-    if (addedPans || disabled || disabledTaps) {
-        
+    if (nativeVertical) VFNeutralizeKillScrollView(card);
+    objc_setAssociatedObject(card, "VFlowCardLocked", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// vgrid5: lock every currently-present card container in the native vertical grid.
+static void VFLockVerticalNativeCards(UIView *root) {
+    if (!root || !gEnabled || gVFExiting || !gVFNativeGrid || !gVFVerticalGrid) return;
+    NSMutableArray *q = [NSMutableArray arrayWithObject:root];
+    int visited = 0;
+    while (q.count > 0 && visited < 1400) {
+        UIView *v = q.lastObject; [q removeLastObject]; visited++;
+        if (VFIsStatusBarView(v)) continue;
+        NSString *cn = NSStringFromClass([v class]);
+        if (VFIsCardContainerClass(cn)) {
+            VFLockSingleCard(v);
+            continue;
+        }
+        for (UIView *sub in v.subviews) [q addObject:sub];
     }
 }
+
+%hook UIGestureRecognizer
+// Keep the recognizers we neutralized from being silently re-enabled mid-scroll.
+- (void)setEnabled:(BOOL)enabled {
+    UIView *gv = self.view;
+    if ([gv isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *sv = (UIScrollView *)gv;
+        if (self == sv.panGestureRecognizer && VFIsSwitcherScrollView(sv)) { %orig(enabled); return; }
+    }
+    if (enabled && gEnabled && !gVFExiting &&
+        objc_getAssociatedObject(self, "VFlowBlocked")) {
+        if (gVFNativeGrid && gVFVerticalGrid) enabled = NO;
+    }
+    %orig(enabled);
+}
+%end
+
+// vgrid16: shutdown of SpringBoard's native swipe-up-to-kill. The card container owns a
+// private kill scroll view (SBFluidSwitcherTouchPassThroughScrollView) whose pan lifts
+// the card straight up. Returning NO from _scrollViewShouldPanGestureTryToBegin: stops
+// the lift before it starts; _updateKillScrollViewEnabled / setKillable: keep the kill
+// scroll view disabled; the view controller callbacks are swallowed as a final guard.
+%hook SBFluidSwitcherItemContainer
+
+- (BOOL)_scrollViewShouldPanGestureTryToBegin:(id)scrollView {
+    if (VFBlockNativeKillActive()) return NO;
+    return %orig;
+}
+
+- (void)_updateKillScrollViewEnabled {
+    %orig;
+    if (VFBlockNativeKillActive()) VFNeutralizeKillScrollView(self);
+}
+
+- (void)setKillable:(BOOL)killable {
+    if (VFBlockNativeKillActive()) killable = NO;
+    %orig(killable);
+}
+
+%end
 
 // SpringBoard re-applies alpha on card containers during its layout passes; intercept
 // the assignment while the card / header is hidden by our swipe overlay (otherwise the
 // real card would flash under the overlay).
 %hook SBReusableSnapshotItemContainer
+
+- (void)didMoveToWindow {
+    %orig;
+    if (gEnabled && !gVFExiting && ((UIView *)self).window) VFLockSingleCard((UIView *)self);
+}
+
+- (void)didMoveToSuperview {
+    %orig;
+    if (gEnabled && !gVFExiting && ((UIView *)self).superview) VFLockSingleCard((UIView *)self);
+}
+
+- (void)layoutSubviews {
+    %orig;
+    if (gEnabled && !gVFExiting && !objc_getAssociatedObject(self, "VFlowCardLocked")) VFLockSingleCard((UIView *)self);
+}
 
 - (void)setAlpha:(CGFloat)alpha {
     if (gEnabled && (self == (id)gVFPanCard || self == (id)gVFPanReturnCard)) {
@@ -2558,96 +2386,70 @@ static void VFApplyVerticalDragLock(UIView *root) {
 
 %end
 
-// Attach our tap recognizers: one on the switcher host view and one on the switcher
-// window, so a tap on any blank area (including the gaps between cards) always reaches
-// handleTap. Both are deduped in handleTap.
-static void VFEnsureTapRecognizers(UIView *host) {
-    if (!host) return;
-    if (!objc_getAssociatedObject(host, "VFlowTap")) {
-        objc_setAssociatedObject(host, "VFlowTap", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleTap:)];
-        tap.numberOfTapsRequired = 1;
-        tap.numberOfTouchesRequired = 1;
-        tap.delegate = [VFTapProxy shared];
-        tap.cancelsTouchesInView = NO;
-        objc_setAssociatedObject(tap, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [host addGestureRecognizer:tap];
-    }
-    UIWindow *win = host.window;
-    if (win && !objc_getAssociatedObject(win, "VFlowWinTap")) {
-        objc_setAssociatedObject(win, "VFlowWinTap", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleTap:)];
-        tap.numberOfTapsRequired = 1;
-        tap.numberOfTouchesRequired = 1;
-        tap.delegate = [VFTapProxy shared];
-        tap.cancelsTouchesInView = NO;
-        objc_setAssociatedObject(tap, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [win addGestureRecognizer:tap];
-    }
-}
 
-static void VFTuneTrollPadGrid(UIView *root) {
-    if (!root || !gVFTrollPadGrid) return;
-    NSMutableArray *q = [NSMutableArray arrayWithObject:root];
-    int n = 0, logged = 0;
-    while (q.count && n < 2500) {
-        UIView *v = q.firstObject; [q removeObjectAtIndex:0]; n++;
-        NSString *cn = NSStringFromClass([v class]);
-        BOOL interesting = ([cn containsString:@"ItemContainer"] || [cn containsString:@"Header"] || [cn isEqualToString:@"SBAppSwitcherScrollView"]);
-        if (interesting && logged < 24 && !v.hidden) {
-            CGRect wr = [v convertRect:v.bounds toView:root.window];
-            if (wr.size.width > 1 && wr.size.height > 1 && CGRectIntersectsRect(wr, root.bounds)) {
-                logged++;
-                if ([v isKindOfClass:[UIScrollView class]]) {
-                    UIScrollView *sv = (UIScrollView *)v;
-                    VFLog(@"  GRID-V %@ f=(%.0f,%.0f %.0fx%.0f) off=%.0f size=%.0f", cn,
-                          wr.origin.x, wr.origin.y, wr.size.width, wr.size.height, sv.contentOffset.x, sv.contentSize.width);
-                } else {
-                    VFLog(@"  GRID-V %@ f=(%.0f,%.0f %.0fx%.0f) a=%.2f", cn,
-                          wr.origin.x, wr.origin.y, wr.size.width, wr.size.height, v.alpha);
-                }
-            }
-        }
-        for (UIView *sub in v.subviews) [q addObject:sub];
-    }
-}
 
-// 4.44 diagnostic: entity Home button event sequence (no behavior change).
-%hook SBUIController
-- (BOOL)clickedMenuButton {
-    gVFHomeSeq++;
-    VFLog(@"HOME #%lu clickedMenuButton self=%p", (unsigned long)gVFHomeSeq, self);
-    VFLogStack(@"HOME-STACK", 8);
-    return %orig;
-}
-- (BOOL)handleHomeButtonSinglePressUp {
-    gVFHomeSeq++;
-    VFLog(@"HOME #%lu handleHomeButtonSinglePressUp self=%p", (unsigned long)gVFHomeSeq, self);
-    VFLogStack(@"HOME-STACK", 8);
-    return %orig;
-}
-- (BOOL)handleHomeButtonDoublePressDown {
-    gVFHomeSeq++;
-    VFLog(@"HOME #%lu handleHomeButtonDoublePressDown (down) self=%p", (unsigned long)gVFHomeSeq, self);
-    return %orig;
-}
-- (BOOL)handleHomeButtonSinglePressUpWithSourceType:(long long)type {
-    VFLog(@"HOME-UP seq=%lu handleHomeButtonSinglePressUpWithSourceType type=%lld self=%p", (unsigned long)gVFHomeSeq, type, self);
-    return %orig;
-}
-- (BOOL)handleMenuDoubleTap {
-    gVFHomeSeq++;
-    VFLog(@"HOME #%lu handleMenuDoubleTap self=%p", (unsigned long)gVFHomeSeq, self);
-    return %orig;
+
+
+
+// vgrid20: QuickAppsKill-style anchor hook — whenever the switcher's own scroll view
+// enters a window, make sure the ✕ sits on its superview (and follows it).
+%hook SBAppSwitcherScrollView
+
+- (void)didMoveToWindow {
+    %orig;
+    if (!gEnabled || !gVFNativeGrid || !gVFVerticalGrid) return;
+    UIView *sv = (UIView *)self;
+    if (!sv.window) {
+        VFHideHUD();
+        return;
+    }
+    gVFClearAnchorWeak = sv.superview;
+    UIView *root = gVFHostView;
+    if (!root) return;
+    if (gVFExiting || gVFClearDismissed || gClearing) return;
+    UIView *host = VFClearAnchorView(root);
+    if (gVFGearButton && host && gVFGearButton.superview == host) {
+        VFLayoutHUD(root);
+    }
+    VFClearSyncVisibility(root, @"scrollview");
 }
 %end
 
-%hook SpringBoard
-- (void)_simulateHomeButtonPress {
-    gVFHomeSeq++;
-    VFLog(@"HOME #%lu _simulateHomeButtonPress self=%p", (unsigned long)gVFHomeSeq, self);
+// vgrid26: Vaon (GitHub) pattern — SBMainSwitcherViewController's own
+// _updateDisplayLayoutElementForLayoutState: fires with switcher layout changes and
+// isAnySwitcherVisible there reflects the real presented state; the transition
+// request hook fires when entering an app. Event-driven, no timer.
+%hook SBMainSwitcherViewController
+
+- (void)_updateDisplayLayoutElementForLayoutState:(id)arg1 {
     %orig;
+    if (!gEnabled || !gVFNativeGrid || !gVFVerticalGrid) return;
+    BOOL vis = NO;
+    id vc = self;
+    if ([vc respondsToSelector:NSSelectorFromString(@"isAnySwitcherVisible")])
+        vis = ((BOOL (*)(id, SEL))objc_msgSend)(vc, NSSelectorFromString(@"isAnySwitcherVisible"));
+    else if ([vc respondsToSelector:NSSelectorFromString(@"isMainSwitcherVisible")])
+        vis = ((BOOL (*)(id, SEL))objc_msgSend)(vc, NSSelectorFromString(@"isMainSwitcherVisible"));
+    static int lastVis = -1;
+    if ((int)vis != lastVis) {
+        lastVis = (int)vis;
+            }
+    if (vis) {
+        gVFClearPresented = YES;
+        gVFClearDismissed = NO;
+        VFClearSyncVisibility(gVFHostView, @"layout-state YES");
+    } else {
+        VFClearHideForLeave();
+    }
 }
+
+- (void)_configureRequest:(id)arg1 forSwitcherTransitionRequest:(id)arg2 withEventLabel:(id)arg3 {
+    %orig;
+    if (gEnabled && gVFNativeGrid && gVFVerticalGrid) {
+                VFClearHideForLeave();
+    }
+}
+
 %end
 
 %hook SBFluidSwitcherViewController
@@ -2657,402 +2459,143 @@ static void VFTuneTrollPadGrid(UIView *root) {
     return %orig;
 }
 
+// vgrid16: swallow the native swipe-to-kill progress callbacks in the vertical grid so
+// a card can never be lifted / faded by SpringBoard's own kill gesture.
+- (void)containerWillBeginSwipingToKill:(id)container {
+    if (VFBlockNativeKillActive()) return;
+    %orig;
+}
+
+- (void)containerDidEndSwipingToKill:(id)container {
+    if (VFBlockNativeKillActive()) return;
+    %orig;
+}
+
+- (void)scrollViewKillingProgressUpdated:(double)progress translation:(CGPoint)translation isDragging:(BOOL)dragging decelerationTargetProgress:(double)targetProgress forContainer:(id)container {
+    if (VFBlockNativeKillActive()) return;
+    %orig(progress, translation, dragging, targetProgress, container);
+}
+
 - (void)viewWillAppear:(BOOL)animated {
-    VFLog(@"LIFE viewWillAppear homeSeq=%lu exiting=%d replaying=%d native=%d burstGuard=%d", (unsigned long)gVFHomeSeq, gVFExiting, gVFReplaying, gVFInNativeToApp, gVFBurstGuard);
-    if (gEnabled && !gVFExiting) VFRestoreDeferredViews();
-    if (gEnabled && gVFTrollPadGrid) {
-        gVFTrollPadGrid = NO;
-        VFLog(@"LIFE restore vertical layout for fresh appearance");
+    if (gEnabled) {
+        if (self.view.hidden) self.view.hidden = NO;
+        if (!CGAffineTransformIsIdentity(self.view.transform)) self.view.transform = CGAffineTransformIdentity;
+        if (gVFHostView) { gVFHostView.hidden = NO; if (!CGAffineTransformIsIdentity(gVFHostView.transform)) gVFHostView.transform = CGAffineTransformIdentity; }
+        UIWindow *vw = self.view.window;
+        if (vw && !CGAffineTransformIsIdentity(vw.transform)) vw.transform = CGAffineTransformIdentity;
     }
-    if (gEnabled && gVFExiting && !gVFReplaying) {
-        gVFBurstGuard = YES;
-        VFLog(@"LIFE viewWillAppear during exit -> burst phantom detected");
-    }
-    if (gEnabled) gVFHostView = self.view;
-    [[VFHUD shared] setVisible:NO];
+        gVFHostView = self.view;
+    VFHideHUD();
+    VFEnsureHostCardPan(self.view);
     %orig;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     if (!gEnabled) return;
-    VFLog(@"LIFE viewDidAppear homeSeq=%lu exiting=%d replaying=%d native=%d burstGuard=%d", (unsigned long)gVFHomeSeq, gVFExiting, gVFReplaying, gVFInNativeToApp, gVFBurstGuard);
-    if (gEnabled && gVFTrollPadGrid && !gVFExiting) { gVFTrollPadGrid = NO; VFLog(@"LIFE force vertical layout at viewDidAppear"); }
-    if (!gVFReplaying && (gVFExiting || gVFBurstGuard)) {
-        if (gVFExiting) gVFBurstGuard = YES;
-        else gVFBurstGuard = NO;
-        VFLog(@"LIFE viewDidAppear suppressed (rapid Home burst): exiting=%d", gVFExiting);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.015 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            VFLog(@"LIFE burst force-close firing original nonanimated dismiss");
-            gVFReplaying = YES;
-            @try {
-                id coord = VFCoordinator();
-                SEL s1 = NSSelectorFromString(@"dismissAllSwitchersNoninteractivelyAnimated:");
-                if (coord && [coord respondsToSelector:s1])
-                    ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, s1, NO);
-            } @catch (NSException *e) {}
-            gVFReplaying = NO;
+        gVFHostView = self.view;
+    VFCaptureSafeTopInset(self.view);
+    NSUInteger rc = VFRecentAppCount();
+    if (rc > 0) gVFCachedCount = rc;
+        VFEnsureHostCardPan(self.view);
+    VFLockVerticalNativeCards(self.view);
+    double nowAp = CFAbsoluteTimeGetCurrent();
+    BOOL realOpen = ((nowAp - gVFClearGestureStamp) < 0.5 ||
+                     (nowAp - gVFClearExplicitOpenStamp) < 1.5);
+    if (realOpen) {
+        gVFClearPresented = YES;
+        gVFClearDismissed = NO;
+    }
+        VFClearSyncVisibility(self.view, @"appear");
+    // coordinator only reports visible after the open gesture settles; a few
+    // one-shot checks (no repeating timer) cover that settle window.
+    __weak UIView *wcr = self.view;
+    NSArray *delays = @[@0.25, @0.6, @1.0];
+    for (NSNumber *dn in delays) {
+        double dsec = dn.doubleValue;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dsec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *hv = wcr;
+            if (!hv || !gEnabled || !gVFNativeGrid || !gVFVerticalGrid) return;
+            if (gVFExiting || gClearing) return;
+            VFClearSyncVisibility(hv, [NSString stringWithFormat:@"appear+%.2f", dsec]);
         });
-        return;
     }
-    // 4.11: a fresh switcher appearance always starts from a clean slate — drop any
-    // leftover overlay / transition flags from an interrupted exit (fixes the rare
-    // "card stuck on top of the app" and quick re-open being dismissed again).
-    gVFNativeTransEnded = NO;
-    if (gVFNativeHomeExit) { VFLog(@"LIFE reset nativeHomeExit at fresh appear"); gVFNativeHomeExit = NO; gSpoofPadIdiom = NO; }
-    if (gVFInNativeToApp) {
-        // user re-opened the switcher while SpringBoard's native toApp transition was
-        // still in flight — drop its watchdog so it cannot tear down this fresh switcher.
-        
-    }
-    gVFInNativeToApp = NO;
-    if (gVFNativePollTimer) { dispatch_source_cancel(gVFNativePollTimer); gVFNativePollTimer = nil; }
-    if (!gVFExiting && (gVFExitWindow || gVFExitSheet)) VFFinishExitOverlay();
-    gVFHostView = self.view;
-    VFLoadPrefs();
-    double now = CFAbsoluteTimeGetCurrent();
-    double dt = now - gLastDisappearTime;
-
-    VFCancelPanOverlay();
-    
-    if (gVFTrollPadGrid) {
-        [[VFHUD shared] setVisible:NO];
-        VFLog(@"LIFE vertical grid mode 4.50 (toggleMain intercept + eased collapse)");
-        VFTuneTrollPadGrid(self.view);
-        return;
-    }
-    VFEnsureTapRecognizers(self.view);
-    VFConfigureScrollViewsInView(self.view, 0);
-    [[VFHUD shared] setVisible:NO];
-    [[VFHUD shared] attachToView:self.view];
-    VFApplyVerticalDragLock(self.view);
     __weak UIView *wv = self.view;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *hv = wv;
-        if (gEnabled && !gVFExiting && hv) VFApplyVerticalDragLock(hv);
+        if (gEnabled && !gVFExiting && hv) VFLockVerticalNativeCards(hv);
     });
 }
 
 - (void)viewDidLayoutSubviews {
     %orig;
-    if ([VFHUD shared].hostView == self.view) [[VFHUD shared] layoutHUD];
-    if (gEnabled && !gVFExiting && !gVFNativeHomeExit) {
-        double now = CFAbsoluteTimeGetCurrent();
-        if (now - gVFLastDragLockPass >= 0.25) {
-            gVFLastDragLockPass = now;
-            VFApplyVerticalDragLock(self.view);
+    if (!gVFSafeTopInsetLocked) VFCaptureSafeTopInset(self.view);
+    if (gVFNativeGrid && gVFVerticalGrid && gVFHostView) {
+        VFLayoutHUD(gVFHostView);
+        if ((!gVFGearButton || gVFGearButton.hidden) && !gClearing) {
+            static double lastLayoutSync = 0;
+            double nowL = CFAbsoluteTimeGetCurrent();
+            if (nowL - lastLayoutSync > 0.25) {
+                lastLayoutSync = nowL;
+                VFClearSyncVisibility(gVFHostView, @"layout");
+            }
+        }
+        if (gVFMemoryLabel && !gVFMemoryLabel.hidden) {
+            static double lastMemRefresh = 0;
+            double nowM = CFAbsoluteTimeGetCurrent();
+            if (nowM - lastMemRefresh > 0.8) { lastMemRefresh = nowM; VFRefreshMemoryLabel(); }
         }
     }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
-    VFLog(@"LIFE viewWillDisappear homeSeq=%lu exiting=%d replaying=%d native=%d", (unsigned long)gVFHomeSeq, gVFExiting, gVFReplaying, gVFInNativeToApp);
-    VFLog(@"LIFE viewWillDisappear flags: nativeHomeExit=%d", gVFNativeHomeExit);
-    if (!gVFExiting && !gVFReplaying) VFLogStack(@"VANISH-STACK", 12);
-    gLastDisappearTime = CFAbsoluteTimeGetCurrent();
-    [[VFHUD shared] setVisible:NO];
+        VFClearHideForLeave();
     %orig;
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
-    VFLog(@"LIFE viewDidDisappear homeSeq=%lu exiting=%d replaying=%d native=%d", (unsigned long)gVFHomeSeq, gVFExiting, gVFReplaying, gVFInNativeToApp);
-    if (gVFNativeHomeExit) { VFLog(@"LIFE reset nativeHomeExit at didDisappear"); gVFNativeHomeExit = NO; gSpoofPadIdiom = NO; }
-    if (gVFInNativeToApp) gVFNativeTransEnded = YES;
+        VFClearHideForLeave();
     VFCancelPanOverlay();
-    gLastDisappearTime = CFAbsoluteTimeGetCurrent();
-    [[VFHUD shared] setVisible:NO];
 }
 
 %end
 
 
-@interface VFRestoreEntry : NSObject
-@property (nonatomic, weak) UIView *view;
-@property (nonatomic) CGAffineTransform transform;
-@property (nonatomic) CGFloat alpha;
-@end
-@implementation VFRestoreEntry
-@end
-static NSMutableArray *gVFDeferredRestore = nil;
-static void VFCenterExitReplay(id coord) {
-    gVFReplaying = YES;
-    @try {
-        SEL s = NSSelectorFromString(@"dismissAllSwitchersNoninteractivelyAnimated:");
-        if (coord && [coord respondsToSelector:s])
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, s, NO);
-    } @catch (NSException *e) {}
-    gVFReplaying = NO;
-}
-static void VFRestoreDeferredViews(void) {
-    if (!gVFDeferredRestore.count) return;
-    NSUInteger n = 0;
-    for (VFRestoreEntry *e in gVFDeferredRestore) {
-        UIView *v = e.view;
-        if (!v) { VFLog(@"CENTER-EXIT restore entry deallocated"); continue; }
-        BOOL inHost = (gVFHostView && [v isDescendantOfView:gVFHostView]);
-        VFLog(@"CENTER-EXIT restore %@ addr=%p inHost=%d sup=%s alpha=%.2f homeSeq=%lu",
-              NSStringFromClass([v class]), v, inHost,
-              v.superview ? class_getName([v.superview class]) : "nil",
-              v.alpha, (unsigned long)gVFHomeSeq);
-        v.transform = e.transform;
-        v.alpha = e.alpha;
-        n++;
-    }
-    VFLog(@"CENTER-EXIT deferred restore views=%lu homeSeq=%lu", (unsigned long)n, (unsigned long)gVFHomeSeq);
-    (void)n;
-    [gVFDeferredRestore removeAllObjects];
-}
-
-// 4.41: layout-agnostic Home exit. Animate the visible native card views (no snapshot)
-// toward screen center, then replay SpringBoard's own non-animated teardown. This avoids
-// the vertical-layout vs native-page mismatch and ignores repeated Home presses mid-exit.
-static BOOL VFCollapseExitAndDismiss(id coord) {
-    if (gVFExiting) return YES;
-    UIView *host = gVFHostView;
-    if (!host || !host.window) {
-        VFLog(@"CENTER-EXIT no host -> nonanimated cleanup");
-        gVFExiting = YES;
-        VFCenterExitReplay(coord);
-        gVFExiting = NO;
-        return YES;
-    }
-    CGRect winB = host.window.bounds;
-    NSMutableArray *cards = [NSMutableArray array];
-    NSMutableArray *headers = [NSMutableArray array];
-    NSMutableArray *q = [NSMutableArray arrayWithObject:host];
-    int visited = 0;
-    while (q.count && visited < 1600) {
-        UIView *v = q.lastObject; [q removeLastObject]; visited++;
-        if (VFIsHUDView(v)) continue;
-        NSString *cn = NSStringFromClass([v class]);
-        if ([cn containsString:@"ItemContainerHeaderView"]) {
-            CGRect r = [v convertRect:v.bounds toView:host.window];
-            if (!v.hidden && v.alpha > 0.05 && r.size.width > 4 && r.size.height > 2 && CGRectIntersectsRect(r, winB))
-                [headers addObject:v];
-        } else if (VFIsCardContainerClass(cn)) {
-            CGRect r = [v convertRect:v.bounds toView:host.window];
-            if (!v.hidden && v.alpha > 0.05 && r.size.width > 20 && r.size.height > 20 && CGRectIntersectsRect(r, winB)) {
-                BOOL nested = NO;
-                UIView *a = v.superview; int h = 0;
-                while (a && h < 6) {
-                    if (VFIsCardContainerClass(NSStringFromClass([a class]))) { nested = YES; break; }
-                    a = a.superview; h++;
-                }
-                if (!nested) [cards addObject:v];
-            }
-        }
-        for (UIView *sub in v.subviews) [q addObject:sub];
-    }
-    if (cards.count == 0) {
-        // 4.42: rapid repeated Home after a completed exit: cards are already collapsed
-        // (alpha 0, restore deferred). Never fall back to the native animated path.
-        VFLog(@"CENTER-EXIT no visible cards (pendingRestore=%lu) homeSeq=%lu -> nonanimated cleanup", (unsigned long)gVFDeferredRestore.count, (unsigned long)gVFHomeSeq);
-        gVFExiting = YES;
-        VFCenterExitReplay(coord);
-        gVFExiting = NO;
-        return YES;
-    }
-    VFLog(@"CENTER-EXIT start cards=%lu headers=%lu homeSeq=%lu", (unsigned long)cards.count, (unsigned long)headers.count, (unsigned long)gVFHomeSeq);
-    gVFExiting = YES;
-    CGPoint center = CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds));
-    if (!gVFDeferredRestore) gVFDeferredRestore = [NSMutableArray array];
-    for (UIView *v in cards) {
-        VFRestoreEntry *e = [VFRestoreEntry new]; e.view = v; e.transform = v.transform; e.alpha = v.alpha;
-        [gVFDeferredRestore addObject:e];
-        VFLog(@"CENTER-EXIT card %@", NSStringFromClass([v class]));
-    }
-    for (UIView *hv in headers) {
-        VFRestoreEntry *e = [VFRestoreEntry new]; e.view = hv; e.transform = hv.transform; e.alpha = hv.alpha;
-        [gVFDeferredRestore addObject:e];
-    }
-    for (UIView *v in cards) {
-        UIView *sup = v.superview;
-        CGPoint target = sup ? [host convertPoint:center toView:sup] : v.center;
-        CGFloat dx = target.x - v.center.x;
-        CGFloat dy = target.y - v.center.y;
-        CGAffineTransform t0 = v.transform;
-        CGAffineTransform t1 = CGAffineTransformConcat(CGAffineTransformMakeTranslation(dx, dy),
-                                                      CGAffineTransformConcat(CGAffineTransformMakeScale(0.18, 0.18), t0));
-        // 4.46: accelerate toward center (native dismiss feel) and fade near the end,
-        // so cards stay readable during most of the converge instead of ghosting early.
-        [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
-            v.transform = t1;
-        } completion:nil];
-        [UIView animateWithDuration:0.15 delay:0.11 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
-            v.alpha = 0.0;
-        } completion:nil];
-    }
-    for (UIView *hv in headers) {
-        [UIView animateWithDuration:0.16 delay:0.02 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
-            hv.alpha = 0.0;
-        } completion:nil];
-    }
-    __weak UIView *wh = host;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.29 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        (void)wh;
-        VFCenterExitReplay(coord);
-        // Do NOT restore alpha/transform here: SpringBoard may still keep one focused
-        // container alive briefly and restoring would resurrect it on Home. Restore is
-        // deferred to the next viewWillAppear instead.
-        gVFExiting = NO;
-        VFLog(@"CENTER-EXIT finished (restore deferred) homeSeq=%lu", (unsigned long)gVFHomeSeq);
-    });
-    return YES;
-}
-
 %hook SBMainSwitcherControllerCoordinator
 
+
+// 4.55.2: NEVER swallow fluid gesture callbacks — doing so left SpringBoard's
+// gesture state half-initialized and crashed to safe mode on swipe-up-to-home.
+// Forward only; remember genuine open requests for phantom detection.
+- (void)fluidSwitcherGestureManager:(id)mgr didBeginGesture:(id)gesture {
+    if (gEnabled && gVFNativeGrid) gVFClearGestureStamp = CFAbsoluteTimeGetCurrent();
+    %orig(mgr, gesture);
+}
+- (void)fluidSwitcherGestureManager:(id)mgr didUpdateGesture:(id)gesture {
+    %orig(mgr, gesture);
+}
+- (void)fluidSwitcherGestureManager:(id)mgr didEndGesture:(id)gesture {
+    %orig(mgr, gesture);
+    if (gEnabled && gVFNativeGrid && gVFVerticalGrid && !gVFExiting && !gClearing && gVFHostView)
+        VFClearSyncVisibility(gVFHostView, @"gest-end");
+}
+
 // Every switcher->app / Home-button dismiss funnels through these three selectors.
-// When the switcher is on screen we take over: VFStartExit freezes the frame, replays
-// the SAME selector non-animated (gVFReplaying -> straight to the original) and plays
-// our own exit.
+// Exit itself is left to SpringBoard; we only make sure the ✕ goes with it.
 - (BOOL)_dismissSwitcherNoninteractivelyToAppLayout:(id)layout dismissFloatingSwitcher:(BOOL)floating animated:(BOOL)animated {
-    VFLog(@"HOOK dismissToApp: homeSeq=%lu anim=%d replaying=%d exiting=%d native=%d clearing=%d canExit=%d", (unsigned long)gVFHomeSeq, animated, gVFReplaying, gVFExiting, gVFInNativeToApp, gClearing, VFSwitcherCanExit());
-    if (gVFReplaying) return %orig(layout, floating, animated);
-    if (gEnabled && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
-        BOOL fromCardTap = (gVFPendingOpenIndex >= 0 &&
-                            (CFAbsoluteTimeGetCurrent() - gVFPendingOpenStamp) < 1.2);
-
-        // 4.15.0: non-card invocation (blank tap / Home button / clear-all).
-        if (!fromCardTap && !gClearing) {
-            // Switcher opened inside an app: exit into THAT app with the exact same
-            // native card->app zoom as tapping its card.
-            NSInteger curIdx = VFCurrentAppLayoutIndex();
-            id curLayout = nil;
-            if (curIdx >= 0) {
-                id selfId = (id)self;
-                SEL rsel = NSSelectorFromString(@"recentAppLayouts");
-                if ([selfId respondsToSelector:rsel]) {
-                    id arr = ((id (*)(id, SEL))objc_msgSend)(selfId, rsel);
-                    if ([arr isKindOfClass:[NSArray class]] && (NSUInteger)curIdx < [arr count])
-                        curLayout = arr[(NSUInteger)curIdx];
-                }
-            }
-            if (curLayout) {
-                layout = curLayout;
-                gVFPendingOpenIndex = curIdx;
-                gVFPendingOpenStamp = CFAbsoluteTimeGetCurrent();
-                fromCardTap = YES;
-            } else {
-                // Opened from Home / anywhere else: app->home style shrink + fade
-                // on a frozen frame until the switcher is completely gone.
-                VFLog(@"VFPlayHome: 4.40 center collapse exit (toApp home)");
-                if (VFCollapseExitAndDismiss(self)) return YES;
-                gVFNativeHomeExit = YES;
-                gSpoofPadIdiom = YES;
-                return %orig(layout, floating, NO);
-            }
-        }
-
-        if (fromCardTap) {
-            // ---- 4.10.0: use SpringBoard's OWN crisp card->app zoom (live snapshot,
-            //      native easing). No overlay, no stretched screenshot, no stuck front
-            //      layer. Our scroll / gesture hooks are suspended while it runs so the
-            //      native transition can actually complete. A watchdog forces the
-            //      reliable non-animated teardown if it ever hangs (no lock-up).
-            gVFInNativeToApp = YES;
-            if (gVFNativePollTimer) { dispatch_source_cancel(gVFNativePollTimer); gVFNativePollTimer = nil; }
-            id coord = self;
-            dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-            dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                                      (uint64_t)(0.05 * NSEC_PER_SEC), (uint64_t)(0.02 * NSEC_PER_SEC));
-            __block int ticks = 0;
-            dispatch_source_set_event_handler(t, ^{
-                if (!gVFInNativeToApp) {   // re-opened switcher / superseded: drop stale watchdog
-                    if (gVFNativePollTimer == t) { dispatch_source_cancel(t); gVFNativePollTimer = nil; }
-                    return;
-                }
-                ticks++;
-                UIView *h = gVFHostView;
-                BOOL up = h && h.window && !h.window.hidden && h.window.alpha > 0.05;
-                if (gVFNativeTransEnded || !up) {
-                    gVFInNativeToApp = NO;
-                    gVFNativeTransEnded = NO;
-                    gVFPendingOpenIndex = -1;
-                    if (gVFNativePollTimer) { dispatch_source_cancel(gVFNativePollTimer); gVFNativePollTimer = nil; }
-                    return;
-                }
-                if (ticks >= 11) {   // ~0.55s watchdog: end the in-flight native transaction ASAP
-                    gVFInNativeToApp = NO;
-                    gVFPendingOpenIndex = -1;
-                    if (gVFNativePollTimer) { dispatch_source_cancel(gVFNativePollTimer); gVFNativePollTimer = nil; }
-                    VFReplayTeardown(coord, VFExitTriggerToApp, layout, floating);
-                }
-            });
-            gVFNativePollTimer = t;
-            dispatch_resume(t);
-            return %orig(layout, floating, YES);
-        }
-
-        // clear-all or unsupported context: tear down non-animated, no overlay.
-        if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
-        gVFInNativeToApp = NO;
-        gVFNativeTransEnded = NO;
-        gVFExiting = NO;
-        gVFPendingOpenIndex = -1;
-        return %orig(layout, floating, NO);
-    } else if (gVFExiting || gVFInNativeToApp) {
-        return YES;
-    }
-    return %orig(layout, floating, gEnabled ? NO : animated);
+        VFClearHideForLeave();
+    return %orig(layout, floating, animated);
 }
 
 - (void)dismissMainSwitcherNoninteractivelyAnimated:(BOOL)animated {
-    VFLog(@"HOOK dismissMain: homeSeq=%lu anim=%d replaying=%d exiting=%d native=%d clearing=%d canExit=%d", (unsigned long)gVFHomeSeq, animated, gVFReplaying, gVFExiting, gVFInNativeToApp, gClearing, VFSwitcherCanExit());
-    if (!gVFReplaying && gVFExiting) { VFLog(@"HOOK dismissMain: swallowed while exit overlay running"); return; }
-    if (!gVFReplaying && gEnabled) {
-        if (!gClearing && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
-            // 4.15.0:
-            //  - blank tap / Home while an app is behind the switcher -> play the
-            //    SAME native card->app zoom as tapping that app's card.
-            //  - blank tap / Home while on Home (or anything else) -> app->home
-            //    style shrink + fade until the switcher is completely gone.
-            NSInteger curIdx = VFCurrentAppLayoutIndex();
-            if (curIdx >= 0) {
-                VFOpenCardAtIndex(curIdx);
-                return;
-            }
-            VFLog(@"VFPlayHome: 4.40 center collapse exit (dismissMain home)");
-            if (VFCollapseExitAndDismiss(self)) return;
-            gVFNativeHomeExit = YES;
-            gSpoofPadIdiom = YES;
-            %orig(NO);
-            return;
-        }
-        VFLog(@"HOOK dismissMain: fallback instant cleanup exiting=%d win=%p sheet=%p", gVFExiting, gVFExitWindow, gVFExitSheet);
-        if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
-        gVFInNativeToApp = NO;
-        gVFNativeTransEnded = NO;
-        gVFExiting = NO;
-        %orig(NO);
-        return;
-    }
-    %orig(gEnabled ? NO : animated);
+        VFClearHideForLeave();
+    %orig(animated);
 }
 
 - (void)dismissAllSwitchersNoninteractivelyAnimated:(BOOL)animated {
-    VFLog(@"HOOK dismissAll: homeSeq=%lu anim=%d replaying=%d exiting=%d native=%d clearing=%d canExit=%d", (unsigned long)gVFHomeSeq, animated, gVFReplaying, gVFExiting, gVFInNativeToApp, gClearing, VFSwitcherCanExit());
-    if (!gVFReplaying && gVFExiting) { VFLog(@"HOOK dismissAll: swallowed while exit overlay running"); return; }
-    if (!gVFReplaying && gEnabled) {
-        if (!gClearing && !gVFExiting && !gVFInNativeToApp && VFSwitcherCanExit()) {
-            NSInteger curIdx = VFCurrentAppLayoutIndex();
-            if (curIdx >= 0) { VFOpenCardAtIndex(curIdx); return; }
-            VFLog(@"VFPlayHome: 4.40 center collapse exit (dismissAll home)");
-            if (VFCollapseExitAndDismiss(self)) return;
-            gVFNativeHomeExit = YES;
-            gSpoofPadIdiom = YES;
-            %orig(NO);
-            return;
-        }
-        if (gVFExiting || gVFExitWindow || gVFExitSheet) VFFinishExitOverlay();
-        gVFInNativeToApp = NO;
-        gVFNativeTransEnded = NO;
-        gVFExiting = NO;
-        %orig(NO);
-        return;
-    }
-    %orig(gEnabled ? NO : animated);
+        VFClearHideForLeave();
+    %orig(animated);
 }
 
 // 4.45: SE3 Home button toggles the main switcher directly through this method;
@@ -3063,28 +2606,16 @@ static BOOL VFCollapseExitAndDismiss(id coord) {
     BOOL vis = NO;
     SEL vs = NSSelectorFromString(@"isMainSwitcherVisible");
     if ([sid respondsToSelector:vs]) vis = ((BOOL (*)(id, SEL))objc_msgSend)(sid, vs);
-    NSInteger curIdx = VFCurrentAppLayoutIndex();
-    VFLog(@"HOOK toggleMain: homeSeq=%lu source=%lld anim=%d vis=%d canExit=%d curIdx=%ld exiting=%d replaying=%d",
-          (unsigned long)gVFHomeSeq, source, animated, vis, VFSwitcherCanExit(), (long)curIdx, gVFExiting, gVFReplaying);
-    if (gVFReplaying) { %orig; return; }
-    if (gEnabled && gVFExiting) {
-        // 4.46: repeated Home while our collapse animation is running must not start
-        // SpringBoard's own toggle/dismiss transition in parallel.
-        VFLog(@"HOOK toggleMain: swallowed during exit animation");
-        return;
-    }
-    if (gEnabled && vis && !gVFInNativeToApp && !gClearing && VFSwitcherCanExit()) {
-        if (curIdx >= 0) { VFOpenCardAtIndex(curIdx); return; }
-        if (VFCollapseExitAndDismiss(self)) return;
+        if (vis) {
+        VFClearHideForLeave();
+    } else {
+        gVFClearExplicitOpenStamp = CFAbsoluteTimeGetCurrent();
+        gVFClearPresented = YES;
+        gVFClearDismissed = NO;
     }
     %orig;
 }
 - (void)_toggleSwitcherTransitionValidatorAnimated:(BOOL)animated windowScene:(id)windowScene {
-    VFLog(@"HOOK toggleValidator: homeSeq=%lu anim=%d exiting=%d replaying=%d", (unsigned long)gVFHomeSeq, animated, gVFExiting, gVFReplaying);
-    if (!gVFReplaying && gEnabled && gVFExiting) {
-        VFLog(@"HOOK toggleValidator: swallowed during exit animation");
-        return;
-    }
     %orig;
 }
 - (void)_loadContentViewControllerIfNecessaryForWindowScene:(id)windowScene {
@@ -3093,12 +2624,7 @@ static BOOL VFCollapseExitAndDismiss(id coord) {
         return;
     }
     VFLoadPrefs();
-    VFLog(@"HOOK loadContent: scene=%p exiting=%d win=%p sheet=%p", windowScene, gVFExiting, gVFExitWindow, gVFExitSheet);
-    // _loadContent runs ONLY on a genuine open (a phantom re-presentation never reloads
-    // the content view), so clear any still-fading exit overlay here.
-    if (gVFExiting) VFFinishExitOverlay();
-    
-    gSpoofPadIdiom = YES;
+        gSpoofPadIdiom = YES;
     %orig(windowScene);
     gSpoofPadIdiom = NO;
     
@@ -3107,31 +2633,9 @@ static BOOL VFCollapseExitAndDismiss(id coord) {
 %end
 
 
-#if VFLOW_LOGGING
-static void VFDumpMethods(const char *clsName, const char *filter1, const char *filter2) {
-    Class c = objc_getClass(clsName);
-    if (!c) { VFLog(@"METH %s MISSING", clsName); return; }
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(c, &n);
-    for (unsigned int i = 0; i < n; i++) {
-        const char *nm = sel_getName(method_getName(ms[i]));
-        BOOL hit = (filter1 && strstr(nm, filter1)) || (filter2 && strstr(nm, filter2));
-        if (hit) VFLog(@"METH %s %s", clsName, nm);
-    }
-    free(ms);
-}
-#endif
 %ctor {
     @autoreleasepool {
         VFLoadPrefs();
-#if VFLOW_LOGGING
-        VFLog(@"==== VFlow 4.50.0 loaded pid=%d ====", (int)getpid());
-        VFDumpMethods("SBHomeHardwareButton", "ome", "ress");
-        VFDumpMethods("SBHomeHardwareButtonGestureRecognizerConfiguration", "ome", "ress");
-        VFDumpMethods("SBUIController", "ome", "enu");
-        VFDumpMethods("SBMainWorkspace", "ome", "witcher");
-        VFDumpMethods("SBMainSwitcherControllerCoordinator", "ismiss", "witcher");
-        VFDumpMethods("SBFluidSwitcherViewController", "ismiss", "ppear");
-#endif
     }
 }
+
