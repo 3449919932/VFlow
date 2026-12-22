@@ -1,0 +1,52 @@
+name: source-unzip
+on:
+  push:
+    paths:
+      - 'source_upload/**'
+permissions:
+  contents: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Unzip source archive
+        run: |
+          set -e
+          shopt -s nullglob
+          files=(source_upload/*.zip)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "no zip to process"
+            exit 0
+          fi
+          ZIP="${files[0]}"
+          TMP=$(mktemp -d)
+          unzip -q -o "$ZIP" -d "$TMP"
+          rm -rf "$TMP/__MACOSX"
+          find "$TMP" -name '.DS_Store' -delete
+          shopt -s dotglob nullglob
+          entries=("$TMP"/*)
+          if [ ${#entries[@]} -eq 1 ] && [ -d "${entries[0]}" ]; then
+            TMP="${entries[0]}"
+          fi
+          shopt -s dotglob nullglob
+          for item in "$TMP"/*; do
+            base=$(basename "$item")
+            if [ "$base" = ".git" ] || [ "$base" = ".github" ] || [ "$base" = "source_upload" ]; then
+              continue
+            fi
+            rm -rf "./$base"
+            cp -R "$item" "./"
+          done
+          rm -rf source_upload
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no changes"
+          else
+            git commit -m "feat: upload source zip (auto unzip)"
+            git push
+          fi
