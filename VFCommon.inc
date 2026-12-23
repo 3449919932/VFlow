@@ -40,13 +40,58 @@ static BOOL gClearing = NO;
 static BOOL gVFExiting = NO;
 
 static NSUInteger gVFCachedCount = 0;
-static CGFloat gVFNativeScale = 0.392;    // 147pt cards on a 375pt screen (original proportion)
+#define VF_MODE_GRID 0
+#define VF_MODE_TIMELINE 1
+#define VF_MODE_CAPSULE 2
+static NSInteger gVFMode = VF_MODE_CAPSULE;
+static CGFloat gVFNativeScale = 0.42;     // default per-mode scale (set in VFLoadPrefs)
 static CGFloat gVFLastGridOffsetY = 0.0;
 static CGFloat gVFSafeTopInset = 0.0;   // 4.54: real top safe area (Dynamic Island ~59pt, SE3 20pt)
+static CGFloat gVFSafeBottomInset = 0.0; // home-indicator safe area for ratio layout on full-screen iPhones
 static BOOL gVFSafeTopInsetLocked = NO; // 4.55: freeze once per switcher session (no layout jitter)
 static BOOL gVFHasGridOffset = NO;
 
 static double gVFLastPanEnd = 0.0;
+static double gVFBlankExitStamp = 0.0;
+static NSMutableDictionary *gVFAppLastUsed = nil;
+static UIView *gVFTimelineAxis = nil;
+static NSArray *gVFTimelineLabels = nil;
+static NSArray *gVFTimelineAxisSegments = nil;
+static NSMutableDictionary *gVFSnapshotTimeCache = nil;
+static BOOL gVFHUDRevealed = NO;
+
+// Capsule mode: only two cards are shown (selected on the left, next app on the right).
+static NSInteger gVFSelectedIndex = 0;
+static BOOL gVFCapsuleVisible = NO;
+static __weak UIView *gVFCapsuleBg = nil;
+static __weak UIView *gVFCapsuleBar = nil;
+static __weak UIScrollView *gVFCapsuleBarScroll = nil;
+static __weak UILabel *gVFCapsuleHint = nil;
+static __weak UILabel *gVFCapsuleArrow = nil;
+static __weak UIButton *gVFCapsuleClearButton = nil;
+static __weak UILabel *gVFCapsuleMemoryLabel = nil;
+static __weak UIView *gVFCapsuleGradient = nil;
+static NSString *const kVFCapsuleLogPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.log";
+
+static void VFCapsuleLog(NSString *fmt, ...);
+static void VFCapsuleEnsure(UIView *host);
+static void VFCapsuleLayout(UIView *host);
+static void VFCapsuleSyncVisibility(UIView *root, NSString *why);
+static void VFCapsuleHide(void);
+static void VFCapsuleRebuildBar(UIView *host);
+static void VFCapsuleRequestRelayout(UIView *host);
+static void VFCapsuleAfterDelete(NSInteger oldIndex);
+static void VFSelectIndex(NSInteger idx, BOOL logIt);
+static void VFSelectDelta(NSInteger delta);
+static BOOL VFCapsulePointInBar(UIView *root, CGPoint p);
+static NSString *VFLayoutBundleID(id layout);
+static void VFClearAllApps(void);
+static void VFStampAppLastUsed(NSString *bid, NSDate *when);
+static void VFSavePrefs(void);
+static void VFClearSyncVisibility(UIView *root, NSString *why);
+static void VFSwitchMode(NSInteger mode);
+static void VFCustomBackgroundSync(UIView *host);
+static NSString *VFMemoryString(void);
 
 static NSInteger cardStyle = 2;
 static double cornerRadius = 16.0;       // pre-scale (native card radius)
@@ -95,6 +140,8 @@ static UIButton *gVFGearButton = nil;
 static UIView *gVFSettingsView = nil;
 static UISwitch *gVFMemorySwitch = nil;
 static UISwitch *gVFClearSwitch = nil;
+static UISwitch *gVFCustomBgSwitch = nil;
+static BOOL gShowCustomBg = YES;
 static UILabel *gVFHintLabel = nil;
 static BOOL gVFSettingsShown = NO;
 static __weak UIView *gVFClearAnchorWeak = nil;
@@ -117,6 +164,11 @@ static void VFClearOwnSetScrollEnabled(UIScrollView *sv, BOOL en) {
     gVFClearOwnScrollWrite--;
 }
 static void VFClearAllApps(void);
+static void VFStampAppLastUsed(NSString *bid, NSDate *when);
+static void VFSavePrefs(void);
+static void VFClearSyncVisibility(UIView *root, NSString *why);
+static void VFSwitchMode(NSInteger mode);
+static void VFCustomBackgroundSync(UIView *host);
 static void VFHideHUD(void);
 static void VFClearHideForLeave(void);
 static void VFLayoutHUD(UIView *host);
@@ -208,4 +260,3 @@ static void VFCancelPanOverlay(void) {
     gVFPanMode = 0;
     gVFPanActive = NO;
 }
-

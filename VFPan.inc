@@ -200,14 +200,56 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
 static void VFLoadPrefs(void) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kVFPrefsPath];
     if (![d isKindOfClass:[NSDictionary class]]) d = nil;
-    gEnabled = YES;   // the dual-column layout is always on
+    gEnabled = YES;
     gShowMemory = d[@"showMemory"] ? [d[@"showMemory"] boolValue] : NO;
     gShowClear = d[@"showClear"] ? [d[@"showClear"] boolValue] : YES;
+    gShowCustomBg = d[@"customBg"] ? [d[@"customBg"] boolValue] : YES;
+    NSInteger mode = VF_MODE_CAPSULE;
+    if (d[@"mode"]) mode = [d[@"mode"] integerValue];
+    if (mode < VF_MODE_GRID || mode > VF_MODE_CAPSULE) mode = VF_MODE_CAPSULE;
+    gVFMode = mode;
+    if (gVFMode == VF_MODE_GRID) gVFNativeScale = 0.3813;
+    else if (gVFMode == VF_MODE_TIMELINE) gVFNativeScale = 0.420;
+    else gVFNativeScale = 0.42;
+    gVFAppLastUsed = [NSMutableDictionary dictionary];
+    id savedUsed = d[@"appLastUsed"];
+    if ([savedUsed isKindOfClass:[NSDictionary class]]) {
+        for (id k in (NSDictionary *)savedUsed) {
+            id t = ((NSDictionary *)savedUsed)[k];
+            if ([k isKindOfClass:[NSString class]] && [t isKindOfClass:[NSNumber class]]) {
+                gVFAppLastUsed[k] = [NSDate dateWithTimeIntervalSince1970:[t doubleValue]];
+            }
+        }
+    }
 }
 
 static void VFSavePrefs(void) {
-    NSDictionary *d = @{ @"showMemory": @(gShowMemory), @"showClear": @(gShowClear) };
+    NSMutableDictionary *used = [NSMutableDictionary dictionary];
+    for (id k in gVFAppLastUsed) {
+        id dt = gVFAppLastUsed[k];
+        if ([k isKindOfClass:[NSString class]] && [dt isKindOfClass:[NSDate class]]) {
+            used[k] = @([(NSDate *)dt timeIntervalSince1970]);
+        }
+    }
+    NSDictionary *d = @{ @"showMemory": @(gShowMemory), @"showClear": @(gShowClear),
+                         @"customBg": @(gShowCustomBg),
+                         @"mode": @(gVFMode), @"appLastUsed": used ?: @{} };
     [d writeToFile:kVFPrefsPath atomically:YES];
+}
+
+static void VFStampAppLastUsed(NSString *bid, NSDate *when) {
+    if (!bid.length) return;
+    if (!when) when = [NSDate date];
+    if (!gVFAppLastUsed) gVFAppLastUsed = [NSMutableDictionary dictionary];
+    gVFAppLastUsed[bid] = when;
+    if (gVFAppLastUsed.count > 80) {
+        NSArray *sorted = [gVFAppLastUsed keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+            return [(NSDate *)a compare:(NSDate *)b];
+        }];
+        NSUInteger drop = sorted.count - 60;
+        for (NSUInteger i = 0; i < drop; i++) [gVFAppLastUsed removeObjectForKey:sorted[i]];
+    }
+    VFSavePrefs();
 }
 
 static NSString *VFMemoryString(void) {
@@ -281,4 +323,3 @@ static BOOL VFSwitcherCanExit(void) {
     if (!w || w.hidden || w.alpha < 0.05) return NO;
     return VFAuthSwitcherVisible(host);
 }
-

@@ -49,7 +49,7 @@ static VFLayout VFLayoutFromModifier(SBMixedGridSwitcherModifier *m) {
     }
     // Do NOT query [m scaleForIndex:] here: SpringBoard's implementation calls
     // _frameForIndex:applyScrollViewContentOffset:, which would recurse forever.
-    if (gVFNativeScale <= 0.0) gVFNativeScale = 0.392;
+    if (gVFNativeScale <= 0.0) gVFNativeScale = (gVFMode == VF_MODE_TIMELINE) ? 0.420 : 0.392;
     return VFLayoutMake(VFModifierCount(m), b, hh, gVFNativeScale);
 }
 
@@ -74,21 +74,38 @@ static NSRange VFVisibleRangeForOffset(SBMixedGridSwitcherModifier *m, CGPoint o
             if (c < arrCount) arrCount = c;
         }
     }
-    if (arrCount == 0 || L.count == 0 || L.rows == 0) return NSMakeRange(0, 0);
-
+    if (arrCount == 0 || L.count == 0) return NSMakeRange(0, 0);
+    if (gVFMode == VF_MODE_CAPSULE) {
+        NSRange r = VFDisplayedRange(MIN(L.count, arrCount));
+        if (r.location >= arrCount) return NSMakeRange(0, 0);
+        if (r.location + r.length > arrCount) r.length = arrCount - r.location;
+        return r;
+    }
     CGFloat viewTop = offset.y;
     CGFloat viewBottom = viewTop + L.bounds.size.height;
     NSInteger first = -1;
     NSInteger last = -1;
-    for (NSUInteger r = 0; r < L.rows; r++) {
-        CGFloat rTop = L.bounds.origin.y + L.topInset + (CGFloat)r * L.rowPitch;
-        CGFloat rBot = rTop + L.headerH + L.cellH;
-        if (rBot > viewTop - 2.0 && rTop < viewBottom + 2.0) {
-            NSUInteger i0 = r * 2;
-            if (i0 >= L.count) break;
-            NSUInteger i1 = (i0 + 1 < L.count) ? (i0 + 1) : (L.count - 1);
-            if (first < 0) first = (NSInteger)i0;
-            last = (NSInteger)i1;
+    if (gVFMode == VF_MODE_TIMELINE) {
+        for (NSUInteger i = 0; i < L.count; i++) {
+            CGRect cell = VFCellFrame(L, i, 0.0);
+            CGFloat rTop = CGRectGetMinY(cell);
+            CGFloat rBot = CGRectGetMaxY(cell);
+            if (rBot > viewTop - 2.0 && rTop < viewBottom + 2.0) {
+                if (first < 0) first = (NSInteger)i;
+                last = (NSInteger)i;
+            }
+        }
+    } else {
+        for (NSUInteger r = 0; r < L.rows; r++) {
+            CGFloat rTop = L.bounds.origin.y + L.topInset + (CGFloat)r * L.rowPitch;
+            CGFloat rBot = rTop + L.headerH + L.cellH;
+            if (rBot > viewTop - 2.0 && rTop < viewBottom + 2.0) {
+                NSUInteger i0 = r * 2;
+                if (i0 >= L.count) break;
+                NSUInteger i1 = (i0 + 1 < L.count) ? (i0 + 1) : (L.count - 1);
+                if (first < 0) first = (NSInteger)i0;
+                last = (NSInteger)i1;
+            }
         }
     }
     if (first < 0 || last < first) return NSMakeRange(0, 0);
@@ -100,6 +117,7 @@ static NSRange VFVisibleRangeForOffset(SBMixedGridSwitcherModifier *m, CGPoint o
 
 static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
     if (!sv) return NO;
+    if (objc_getAssociatedObject(sv, "VFlowCapsuleBarScroll")) return NO;
     if (gVFNativeGrid && !gVFVerticalGrid) return NO;
     if (gVFExiting) return NO;
     if (VFViewIsInCard(sv, nil)) return NO;    // scroll views inside a card snapshot are not the grid
@@ -119,6 +137,7 @@ static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
 // vgrid1: grid content height = rows * rowPitch + insets.
 static CGSize VFGridContentSize(void) {
     CGRect b = [UIScreen mainScreen].bounds;
+    if (gVFMode == VF_MODE_CAPSULE) return b.size;
     NSUInteger count = gVFCachedCount;
     if (count == 0) return b.size;
     VFLayout L = VFLayoutMake(count, b, 26.0, gVFNativeScale);

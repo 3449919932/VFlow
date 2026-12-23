@@ -1,45 +1,49 @@
-# VFlow 双排后台
+# VFlow 三合一后台（6.1）
 
-让 iPhone 的多任务后台变成可上下滚动的双列卡片网格（类似 iPad 调度中心），保留应用图标与名称头。
+一个插件整合三种 iPhone 多任务后台样式，在后台界面右上角齿轮面板里实时切换：
 
-## 功能
+- **双排 5.0**：原版双列网格后台，卡片按原比例排列，上下滑动浏览，左右滑动删除，底部一键清空与内存显示。
+- **时间线**：交错瀑布流时间线，按应用最后使用时间分组显示，适合回看最近用过的应用。
+- **胶囊双卡**：自定义背景 + 底部胶囊图标栏 + 左右双卡预览，底部滑动切换应用，上滑卡片清除后台。
 
-- 双列纵向连续滚动卡片（iPhone SE3 上约 147pt 宽、圆角 16，带图标与名称头）
-- 上下滑动浏览后台卡片，左右滑动删除单张卡片
-- 底部白色 ✕ 一键清空后台
-- 右上角实时显示可用内存，齿轮可开关「内存文字 / 清空按钮」
-- 点击卡片：使用系统原生「卡片放大到 App」动画
-- 桌面按 Home 退出后台：卡片向屏幕中心收拢并淡出，退出期间连续按 Home 不会触发系统原生过渡
-- 适配 iOS 15.0 – 17.3.1，Dopamine RootHide（arm64e）与 Rootless（arm64）双版本
-- 已移除诊断日志代码
+## 6.1 功能
+
+- 三种样式共用一个自定义背景开关：可在齿轮面板里打开/关闭「使用自定义背景（所有样式）」，并「从相册选择一张图」作为全局背景。
+- 无自定义背景图时，双排 / 时间线使用深色渐变底板，避免透出主屏 Dock 图标。
+- 实时切换样式：齿轮面板内点击「双排 5.0 / 时间线 / 胶囊」，无需注销或重启 SpringBoard。
+- 保留各样式原有手势：双排 / 时间线支持横向拖动删除；胶囊支持上滑删除与底部胶囊栏滑动切换。
+- 点击卡片使用系统原生放大动画进入 App；点空白或 Home 键返回。
+- 支持 iOS 15.0 – 17.3.1，提供 RootHide（arm64e）与 Rootless（arm64）两个版本。
+- 作者 / 维护者：大飞鱼。
 
 ## 安装
 
-方式一：Sileo / Zebra 添加软件源 `https://3449919932.github.io/`，搜索「双排后台」安装。
+Sileo / Zebra 添加软件源 `https://3449919932.github.io/`，搜索「VFlow 三合一后台」安装。源内保留历史版本 4.50.0 / 5.0 的成品包，新版本 6.1 会作为最新版本显示。
 
-方式二：在 Releases 下载 deb：
+对应成品包：
 
-- RootHide / arm64e：`com.vflow.tweak_5.0_iphoneos-arm64e.deb`
-- Rootless / arm64：`com.vflow.tweak_5.0_iphoneos-arm64.deb`
-- 源码包：`VFlow-5.0-source.zip`
+- Rootless / arm64：`com.vflow.tweak_6.1_iphoneos-arm64.deb`
+- RootHide / arm64e：`com.vflow.tweak_6.1_iphoneos-arm64e.deb`
 
 ## 源码结构
 
 - `Tweak.x`：模块引用、Logos hook 装配、`%ctor`
-- `VFCommon.inc`：公共状态、跨模块函数契约、滚动冻结清理
+- `VFCommon.inc`：公共状态、样式枚举 `VF_MODE_GRID / TIMELINE / CAPSULE`、跨模块函数契约
 - `VFPan.inc`：截图与拖拽浮层
-- `VFGeometry.inc`：双列网格布局纯计算
+- `VFGeometry.inc`：按样式分支的布局几何计算
 - `VFCard.inc`：卡片命中 / 打开 / 删除
-- `VFGestures.inc`：手势代理
-- `VFHUD.inc`：偏好、内存文字、齿轮设置、✕ 清后台
-- `VFModifiers.inc`：SwitcherModifier 几何适配
+- `VFGestures.inc`：手势代理（按样式分派）
+- `VFHUD.inc`：偏好读写、右上角齿轮设置面板、样式切换、内存文字、✕ 清空、换背景选图
+- `VFModifiers.inc`：SwitcherModifier 几何适配（按样式分支）
+- `VFCapsule.inc`：胶囊双卡预览、底部图标栏、快照缓存与全局自定义背景同步
 - `ARCHITECTURE.md`：模块职责与修改约定
 
 ## 源码构建
 
-需要 Theos，`THEOS` 默认 `/Users/macos/theos`：
+需要 Theos，`THEOS` 默认 `/usr/local/theos` 或本机 `/Users/macos/theos`：
 
 ```sh
-make clean && make package FINALPACKAGE=1 THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip            # RootHide (arm64e)
-make clean && make package FINALPACKAGE=1 SCHEME=rootless THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip  # Rootless (arm64)
+export THEOS=/Users/macos/theos TARGET=iphone:clang:16.5:15.0 THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip
+make clean && make package FINALPACKAGE=1                        # RootHide (arm64e)
+make clean && make package FINALPACKAGE=1 SCHEME=rootless        # Rootless (arm64)
 ```

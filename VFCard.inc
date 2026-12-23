@@ -50,9 +50,10 @@ static NSInteger VFCardIndexForView(UIView *card, UIView *host) {
     VFLayout L = VFLayoutMake(count, host.bounds, 26.0, gVFNativeScale);
     CGRect cr = [card convertRect:card.bounds toView:host];
     CGPoint q = CGPointMake(CGRectGetMidX(cr), CGRectGetMidY(cr));
+    NSRange vis = VFDisplayedRange(count);
     NSInteger best = -1;
     CGFloat bestD = CGFLOAT_MAX;
-    for (NSUInteger i = 0; i < count; i++) {
+    for (NSUInteger i = vis.location; i < vis.location + vis.length; i++) {
         CGRect cell = VFCellFrame(L, i, oy);
         CGFloat d = hypot(q.x - CGRectGetMidX(cell), q.y - CGRectGetMidY(cell));
         if (d < bestD) { bestD = d; best = (NSInteger)i; }
@@ -106,12 +107,17 @@ static void VFOpenCardAtIndex(NSInteger idx) {
         return;
     }
     
-    // vgrid18: leaving the switcher into an app — the ✕ must go with the switcher.
+    // vgrid18: leaving the switcher into an app — overlay chrome must go with it.
+    NSString *bid = VFLayoutBundleID(layout);
+    if (bid.length) VFStampAppLastUsed(bid, [NSDate date]);
+    VFCapsuleLog(@"open idx=%ld bid=%@", (long)idx, bid ?: @"?");
     VFClearHideForLeave();
+    VFCapsuleHide();
     @try {
-        ((void (*)(id, SEL, id, BOOL, BOOL))objc_msgSend)(coord, ds, layout, NO, YES);
+        BOOL ok = ((BOOL (*)(id, SEL, id, BOOL, BOOL))objc_msgSend)(coord, ds, layout, NO, YES);
+        VFCapsuleLog(@"open dismiss ret=%d", ok ? 1 : 0);
     } @catch (NSException *e) {
-        
+        VFCapsuleLog(@"open exception %@", e);
     }
 }
 
@@ -199,10 +205,12 @@ static BOOL VFKillCardItem(id item) {
     SEL delSel = NSSelectorFromString(@"deleteAppLayoutForDisplayItem:");
     if (![coord respondsToSelector:delSel]) return NO;
     BOOL did = YES;
+    NSInteger oldSel = gVFSelectedIndex;
     @try { ((void (*)(id, SEL, id))objc_msgSend)(coord, delSel, item); }
     @catch (NSException *e) { did = NO; }
     NSUInteger remain = VFRecentAppCount();
     gVFCachedCount = remain > 0 ? remain : 1;
+    VFCapsuleAfterDelete(oldSel);
     return did;
 }
 
@@ -235,6 +243,3 @@ static BOOL VFKillCardItem(id item) {
 //             -> retreat style)
 //    All   = dismissAllSwitchersNoninteractivelyAnimated:
 //
-
-
-

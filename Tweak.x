@@ -22,6 +22,7 @@
 #include "VFGestures.inc"
 #include "VFHUD.inc"
 #include "VFModifiers.inc"
+#include "VFCapsule.inc"
 
 // ======================= Hooks 装配层 =======================
 #pragma mark - Hooks (enable the native iPad-style grid switcher on iPhone)
@@ -138,7 +139,7 @@
 }
 
 - (double)scaleForIndex:(unsigned long long)index {
-    if (gEnabled && gVFVerticalGrid) return gVFNativeScale;
+    if (gEnabled && gVFVerticalGrid) return VFScaleForIndex((NSUInteger)index);
     return %orig(index);
 }
 
@@ -232,6 +233,13 @@
     if (y < 0.0) y = 0.0;
     if (y > maxY) y = maxY;
     return CGPointMake(0.0, y);
+}
+
+- (CGSize)_scaledCardSizeForIndex:(unsigned long long)index {
+    if (!gEnabled || !gVFVerticalGrid) return %orig(index);
+    VFLayout L = VFLayoutFromModifier(self);
+    if (index >= L.count) return CGSizeZero;
+    return VFCellSize(L, (NSUInteger)index);
 }
 
 - (CGSize)_contentSize {
@@ -505,6 +513,19 @@ static void VFEnsureHostCardPan(UIView *host) {
     objc_setAssociatedObject(pan, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(pan, "VFlowHostPan", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [host addGestureRecognizer:pan];
+    // 自己接管空白点击：不依赖 SpringBoard 在混合网格里时灵时不灵的原生空白 tap。
+    if (!objc_getAssociatedObject(host, "VFlowHostBlankTap")) {
+        objc_setAssociatedObject(host, "VFlowHostBlankTap", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UITapGestureRecognizer *btap = [[UITapGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleBlankTap:)];
+        btap.numberOfTapsRequired = 1;
+        btap.numberOfTouchesRequired = 1;
+        btap.delegate = [VFTapProxy shared];
+        btap.cancelsTouchesInView = NO;
+        btap.delaysTouchesBegan = NO;
+        btap.delaysTouchesEnded = NO;
+        objc_setAssociatedObject(btap, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [host addGestureRecognizer:btap];
+    }
     }
 
 static void VFLockSingleCard(UIView *card) {
@@ -758,6 +779,7 @@ static void VFLockVerticalNativeCards(UIView *root) {
         if (vw && !CGAffineTransformIsIdentity(vw.transform)) vw.transform = CGAffineTransformIdentity;
     }
         gVFHostView = self.view;
+    if (!gVFClearPresented) gVFSelectedIndex = 0;
     VFHideHUD();
     VFEnsureHostCardPan(self.view);
     %orig;
@@ -804,6 +826,7 @@ static void VFLockVerticalNativeCards(UIView *root) {
     %orig;
     if (!gVFSafeTopInsetLocked) VFCaptureSafeTopInset(self.view);
     if (gVFNativeGrid && gVFVerticalGrid && gVFHostView) {
+        if (gVFMode == VF_MODE_CAPSULE) VFCapsuleLayout(gVFHostView);
         VFLayoutHUD(gVFHostView);
         if ((!gVFGearButton || gVFGearButton.hidden) && !gClearing) {
             static double lastLayoutSync = 0;
