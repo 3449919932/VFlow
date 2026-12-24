@@ -170,6 +170,90 @@ static NSString *VFLayoutBundleID(id layout) {
     return nil;
 }
 
+// Recent-app layout access is the single source used by card selection, HUD and
+// capsule chrome. Other layers must not query coordinator.recentAppLayouts again.
+static NSArray *VFRecentLayoutsSafe(void) {
+    id coord = VFCoordinator();
+    if (!coord) return @[];
+    SEL sel = NSSelectorFromString(@"recentAppLayouts");
+    if (![coord respondsToSelector:sel]) return @[];
+    id obj = nil;
+    @try {
+        obj = ((id (*)(id, SEL))objc_msgSend)(coord, sel);
+    } @catch (NSException *e) { return @[]; }
+    return [obj isKindOfClass:[NSArray class]] ? (NSArray *)obj : @[];
+}
+
+static NSString *VFFrontmostBundleID(void) {
+    id (*msg)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    id front = nil;
+
+    @try {
+        Class acCls = NSClassFromString(@"SBApplicationController");
+        id ac = acCls ? ((id (*)(id, SEL))msg)(acCls, @selector(sharedInstance)) : nil;
+        if (ac && [ac respondsToSelector:@selector(frontmostApplication)]) {
+            front = msg(ac, @selector(frontmostApplication));
+        }
+    } @catch (NSException *e) {}
+
+    if (!front) {
+        @try {
+            Class wsCls = NSClassFromString(@"SBMainWorkspace");
+            id ws = wsCls ? ((id (*)(id, SEL))msg)(wsCls, @selector(sharedInstance)) : nil;
+            if (ws && [ws respondsToSelector:@selector(frontmostApplication)]) {
+                front = msg(ws, @selector(frontmostApplication));
+            }
+        } @catch (NSException *e) {}
+    }
+
+    if (!front) {
+        @try {
+            UIApplication *app = [UIApplication sharedApplication];
+            SEL sel = @selector(_accessibilityFrontMostApplication);
+            if (app && [app respondsToSelector:sel]) front = msg(app, sel);
+        } @catch (NSException *e) {}
+    }
+
+    NSString *bid = VFDisplayItemBundleID(front);
+    if (!bid && front) bid = NSStringFromClass([front class]);
+    if ([bid isEqualToString:@"com.apple.springboard"]) return nil;
+    return bid.length ? bid : nil;
+}
+
+static NSInteger VFLayoutIndexForBundleID(NSArray *layouts, NSString *bid) {
+    if (!bid.length || !layouts.count) return -1;
+    for (NSUInteger i = 0; i < layouts.count; i++) {
+        NSString *layoutBid = VFLayoutBundleID(layouts[i]);
+        if ([layoutBid isEqualToString:bid]) return (NSInteger)i;
+    }
+    return -1;
+}
+
+// Selection resolution belongs to the card layer: the capsule left card should
+// follow the app actually behind the switcher, not a hard-coded index zero.
+static NSInteger VFSelectedLayoutIndex(void) {
+    NSString *bid = VFFrontmostBundleID();
+    if (!bid) return -1;
+    return VFLayoutIndexForBundleID(VFRecentLayoutsSafe(), bid);
+}
+
+static void VFResolveSelectedIndex(void) {
+    NSArray *layouts = VFRecentLayoutsSafe();
+    NSUInteger count = layouts.count;
+    if (count == 0) {
+        gVFSelectedIndex = 0;
+        return;
+    }
+
+    NSInteger resolved = VFSelectedLayoutIndex();
+    if (resolved < 0) resolved = gVFSelectedIndex;
+    if (resolved < 0) resolved = 0;
+    if ((NSUInteger)resolved >= count) resolved = (NSInteger)count - 1;
+    gVFSelectedIndex = resolved;
+    NSString *bid = VFLayoutBundleID(layouts[(NSUInteger)resolved]);
+    VFCapsuleLog(@"resolve selected idx=%ld/%lu bid=%@", (long)resolved, (unsigned long)count, bid ?: @"?");
+}
+
 // Index of the current (frontmost) app's card in recentAppLayouts, or -1 when
 // the switcher is over Home (or the app cannot be matched).
 

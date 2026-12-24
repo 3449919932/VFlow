@@ -204,6 +204,7 @@ static void VFLoadPrefs(void) {
     gShowMemory = d[@"showMemory"] ? [d[@"showMemory"] boolValue] : NO;
     gShowClear = d[@"showClear"] ? [d[@"showClear"] boolValue] : YES;
     gShowCustomBg = d[@"customBg"] ? [d[@"customBg"] boolValue] : YES;
+    gVFEnableLog = d[@"enableLog"] ? [d[@"enableLog"] boolValue] : YES;
     NSInteger mode = VF_MODE_CAPSULE;
     if (d[@"mode"]) mode = [d[@"mode"] integerValue];
     if (mode < VF_MODE_GRID || mode > VF_MODE_CAPSULE) mode = VF_MODE_CAPSULE;
@@ -232,7 +233,7 @@ static void VFSavePrefs(void) {
         }
     }
     NSDictionary *d = @{ @"showMemory": @(gShowMemory), @"showClear": @(gShowClear),
-                         @"customBg": @(gShowCustomBg),
+                         @"customBg": @(gShowCustomBg), @"enableLog": @(gVFEnableLog),
                          @"mode": @(gVFMode), @"appLastUsed": used ?: @{} };
     [d writeToFile:kVFPrefsPath atomically:YES];
 }

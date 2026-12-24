@@ -74,6 +74,8 @@ static __weak UIView *gVFCapsuleGradient = nil;
 static NSString *const kVFCapsuleLogPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.log";
 
 static void VFCapsuleLog(NSString *fmt, ...);
+static void VFCapsuleClearLog(void);
+static void VFCapsuleCopyLog(void);
 static void VFCapsuleEnsure(UIView *host);
 static void VFCapsuleLayout(UIView *host);
 static void VFCapsuleSyncVisibility(UIView *root, NSString *why);
@@ -85,6 +87,10 @@ static void VFSelectIndex(NSInteger idx, BOOL logIt);
 static void VFSelectDelta(NSInteger delta);
 static BOOL VFCapsulePointInBar(UIView *root, CGPoint p);
 static NSString *VFLayoutBundleID(id layout);
+static NSArray *VFRecentLayoutsSafe(void);
+static NSString *VFFrontmostBundleID(void);
+static NSInteger VFSelectedLayoutIndex(void);
+static void VFResolveSelectedIndex(void);
 static void VFClearAllApps(void);
 static void VFStampAppLastUsed(NSString *bid, NSDate *when);
 static void VFSavePrefs(void);
@@ -134,6 +140,7 @@ static void VFLockSingleCard(UIView *card);
 static NSString *const kVFPrefsPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.plist";
 static BOOL gShowMemory = NO;   // 右上角内存文字（默认关）
 static BOOL gShowClear = YES;   // 底部 ✕ 清空按钮（默认开）
+static BOOL gVFEnableLog = YES; // 诊断日志开关（默认开，可在设置里关闭）
 static UIButton *gVFClearButton = nil;
 static UILabel *gVFMemoryLabel = nil;
 static UIButton *gVFGearButton = nil;
@@ -141,6 +148,7 @@ static UIView *gVFSettingsView = nil;
 static UISwitch *gVFMemorySwitch = nil;
 static UISwitch *gVFClearSwitch = nil;
 static UISwitch *gVFCustomBgSwitch = nil;
+static UISwitch *gVFLogSwitch = nil;
 static BOOL gShowCustomBg = YES;
 static UILabel *gVFHintLabel = nil;
 static BOOL gVFSettingsShown = NO;

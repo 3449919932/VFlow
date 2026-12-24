@@ -3,11 +3,11 @@ export TARGET := iphone:clang:16.5:15.0
 
 # Two build variants:
 #   make clean && make package FINALPACKAGE=1                   -> SCHEME=roothide (arm64e)
-#   make clean && make package FINALPACKAGE=1 SCHEME=rootless   -> SCHEME=rootless (arm64)
+#   make clean && make package FINALPACKAGE=1 SCHEME=rootless   -> SCHEME=rootless (arm64 + arm64e)
 SCHEME ?= roothide
 
 ifeq ($(SCHEME),rootless)
-export ARCHS := arm64
+export ARCHS := arm64 arm64e
 export THEOS_PACKAGE_SCHEME := rootless
 else
 export ARCHS := arm64e

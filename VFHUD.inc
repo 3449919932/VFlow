@@ -26,6 +26,7 @@ static void VFPresentBackgroundPicker(void);
 - (void)settingChanged:(UISwitch *)sw;
 - (void)modeTapped:(UIButton *)btn;
 - (void)bgTapped:(UIButton *)btn;
+- (void)logButtonTapped:(UIButton *)btn;
 @end
 
 @implementation VFClearTarget
@@ -46,6 +47,15 @@ static void VFPresentBackgroundPicker(void);
 }
 - (void)bgTapped:(UIButton *)btn {
     VFPresentBackgroundPicker();
+}
+- (void)logButtonTapped:(UIButton *)btn {
+    if (btn.tag == 106) {
+        VFCapsuleClearLog();
+        if (gVFHintLabel) gVFHintLabel.text = @"日志已清除";
+    } else if (btn.tag == 107) {
+        VFCapsuleCopyLog();
+        if (gVFHintLabel) gVFHintLabel.text = @"日志已复制到剪贴板";
+    }
 }
 @end
 
@@ -178,12 +188,7 @@ static void VFClearAllApps(void) {
         gVFClearDismissed = YES;
         VFHideHUD();
     }
-    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
-    NSArray *layouts = nil;
-    if ([coord respondsToSelector:rsel]) {
-        id obj = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
-        if ([obj isKindOfClass:[NSArray class]]) layouts = (NSArray *)obj;
-    }
+    NSArray *layouts = VFRecentLayoutsSafe();
     // collect unique bundle identifiers, keeping layout order
     NSMutableArray *bundleIDs = [NSMutableArray array];
     NSMutableArray *items = [NSMutableArray array];
@@ -346,7 +351,7 @@ static UIView *VFEnsureHUDViews(UIView *root) {
         }
         for (UIView *v in oldViews) [v removeFromSuperview];
         gVFMemoryLabel = nil; gVFGearButton = nil; gVFSettingsView = nil; gVFTimelineAxis = nil; gVFTimelineAxisSegments = nil; gVFTimelineLabels = nil;
-        gVFMemorySwitch = nil; gVFClearSwitch = nil; gVFCustomBgSwitch = nil; gVFHintLabel = nil;
+        gVFMemorySwitch = nil; gVFClearSwitch = nil; gVFCustomBgSwitch = nil; gVFLogSwitch = nil; gVFHintLabel = nil;
         gVFSettingsShown = NO;
 
         NSMutableArray *segs = [NSMutableArray array];
@@ -485,6 +490,39 @@ static UIView *VFEnsureHUDViews(UIView *root) {
         [bgBtn addTarget:target action:@selector(bgTapped:) forControlEvents:UIControlEventTouchUpInside];
         [sv addSubview:bgBtn];
 
+        UILabel *logLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        logLabel.text = @"记录诊断日志";
+        logLabel.textColor = [UIColor whiteColor];
+        logLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+        logLabel.tag = 204;
+        [sv addSubview:logLabel];
+        UISwitch *logSw = [[UISwitch alloc] initWithFrame:CGRectZero];
+        logSw.tag = 105;
+        logSw.onTintColor = [UIColor systemGreenColor];
+        [logSw addTarget:target action:@selector(settingChanged:) forControlEvents:UIControlEventValueChanged];
+        [sv addSubview:logSw];
+        gVFLogSwitch = logSw;
+
+        UIButton *clearLogBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        [clearLogBtn setTitle:@"清除日志" forState:UIControlStateNormal];
+        [clearLogBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        clearLogBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        clearLogBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+        clearLogBtn.layer.cornerRadius = 8.0;
+        clearLogBtn.tag = 106;
+        [clearLogBtn addTarget:target action:@selector(logButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [sv addSubview:clearLogBtn];
+
+        UIButton *copyLogBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        [copyLogBtn setTitle:@"复制日志" forState:UIControlStateNormal];
+        [copyLogBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        copyLogBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        copyLogBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+        copyLogBtn.layer.cornerRadius = 8.0;
+        copyLogBtn.tag = 107;
+        [copyLogBtn addTarget:target action:@selector(logButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [sv addSubview:copyLogBtn];
+
         UILabel *hint = [[UILabel alloc] initWithFrame:CGRectZero];
         hint.text = @"改完立即生效 · 点齿轮关闭";
         hint.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
@@ -511,12 +549,7 @@ static UIView *VFEnsureHUDViews(UIView *root) {
 
 // ---- 时间轴真实时间标签 ----------------------------------------------------
 static NSArray *VFRecentLayoutsArray(void) {
-    id coord = VFCoordinator();
-    if (!coord) return @[];
-    SEL sel = NSSelectorFromString(@"recentAppLayouts");
-    if (![coord respondsToSelector:sel]) return @[];
-    id obj = ((id (*)(id, SEL))objc_msgSend)(coord, sel);
-    return [obj isKindOfClass:[NSArray class]] ? (NSArray *)obj : @[];
+    return VFRecentLayoutsSafe();
 }
 
 static NSDate *VFNewestSnapshotDateAtPath(NSString *root) {
@@ -754,6 +787,12 @@ static void VFLayoutHUD(UIView *host) {
         }
     }
     CGFloat topY = (safeTop > 20.5) ? (safeTop + 6.0) : 22.0;
+    CGFloat safeBot = 16.0;
+    if (gVFSafeBottomInset > 0.5) safeBot = gVFSafeBottomInset;
+    if (@available(iOS 11.0, *)) {
+        if (host.safeAreaInsets.bottom > safeBot) safeBot = host.safeAreaInsets.bottom;
+        if (host.window && host.window.safeAreaInsets.bottom > safeBot) safeBot = host.window.safeAreaInsets.bottom;
+    }
 
     #define VF_SET_ROOT_FRAME(v, rect) do { \
         CGRect _r = [host convertRect:(rect) toView:sv]; \
@@ -776,12 +815,13 @@ static void VFLayoutHUD(UIView *host) {
     }
     if (gVFClearButton) {
         CGFloat d = 40.0;
-        VF_SET_ROOT_FRAME(gVFClearButton, CGRectMake((W - d) * 0.5, H - d - 16.0, d, d));
+        CGFloat bottomPad = safeBot + 12.0;
+        VF_SET_ROOT_FRAME(gVFClearButton, CGRectMake((W - d) * 0.5, H - d - bottomPad, d, d));
     }
     if (gVFSettingsView) {
         BOOL cap = (gVFMode == VF_MODE_CAPSULE);
         CGFloat swW = MIN(320.0, W - 24.0);
-        CGFloat swH = cap ? 188.0 : 266.0;
+        CGFloat swH = cap ? 270.0 : 360.0;
         VF_SET_ROOT_FRAME(gVFSettingsView, CGRectMake((W - swW) * 0.5, topY + 34.0, swW, swH));
         for (int i = 0; i < 2; i++) {
             UIView *l = [gVFSettingsView viewWithTag:201 + i];
@@ -817,7 +857,19 @@ static void VFLayoutHUD(UIView *host) {
         UIView *bgb = [gVFSettingsView viewWithTag:104];
         CGFloat bgbY = btnY + 42.0;
         if (bgb) bgb.frame = CGRectMake(16.0, bgbY, swW - 32.0, 34.0);
-        if (gVFHintLabel) gVFHintLabel.frame = CGRectMake(8.0, bgbY + 44.0, swW - 16.0, 24.0);
+
+        UIView *logLabel = [gVFSettingsView viewWithTag:204];
+        UIView *logSw = [gVFSettingsView viewWithTag:105];
+        CGFloat logRowY = bgbY + 42.0;
+        if (logLabel) logLabel.frame = CGRectMake(16.0, logRowY, swW - 16.0 - 60.0 - 12.0, 31.0);
+        if (logSw) logSw.frame = CGRectMake(swW - 16.0 - 51.0, logRowY, 51.0, 31.0);
+        CGFloat logBtnY = logRowY + 38.0;
+        CGFloat logBtnW = (swW - 32.0 - 8.0) / 2.0;
+        UIView *clearLogBtn = [gVFSettingsView viewWithTag:106];
+        UIView *copyLogBtn = [gVFSettingsView viewWithTag:107];
+        if (clearLogBtn) clearLogBtn.frame = CGRectMake(16.0, logBtnY, logBtnW, 34.0);
+        if (copyLogBtn) copyLogBtn.frame = CGRectMake(16.0 + logBtnW + 8.0, logBtnY, logBtnW, 34.0);
+        if (gVFHintLabel) gVFHintLabel.frame = CGRectMake(8.0, logBtnY + 42.0, swW - 16.0, 24.0);
         VFRefreshModeButtons();
     }
     #undef VF_SET_ROOT_FRAME
@@ -840,6 +892,7 @@ static void VFHUDSettingsTapped(void) {
     if (gVFMemorySwitch) gVFMemorySwitch.on = gShowMemory;
     if (gVFClearSwitch) gVFClearSwitch.on = gShowClear;
     if (gVFCustomBgSwitch) gVFCustomBgSwitch.on = gShowCustomBg;
+    if (gVFLogSwitch) gVFLogSwitch.on = gVFEnableLog;
     VFClearSyncVisibility(gVFHostView, @"gear");
     VFLayoutHUD(gVFHostView);
 }
@@ -848,6 +901,7 @@ static void VFHUDSettingChanged(NSInteger tag, BOOL isOn) {
     if (tag == 101) gShowMemory = isOn;
     else if (tag == 102) gShowClear = isOn;
     else if (tag == 103) gShowCustomBg = isOn;
+    else if (tag == 105) gVFEnableLog = isOn;
     VFSavePrefs();
     VFClearSyncVisibility(gVFHostView, @"setting");
     VFLayoutHUD(gVFHostView);
@@ -870,7 +924,7 @@ static void VFSwitchMode(NSInteger mode) {
     if (gVFMode == VF_MODE_GRID) gVFNativeScale = 0.3813;
     else if (gVFMode == VF_MODE_TIMELINE) gVFNativeScale = 0.420;
     else gVFNativeScale = 0.42;
-    gVFSelectedIndex = 0;
+    VFResolveSelectedIndex();
     gVFBlankExitStamp = 0.0;
     if (gVFSnapshotTimeCache) [gVFSnapshotTimeCache removeAllObjects];
     VFHideHUD();

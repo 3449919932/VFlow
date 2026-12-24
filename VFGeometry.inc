@@ -27,12 +27,7 @@ typedef struct {
 } VFLayout;
 
 static NSUInteger VFRecentAppCount(void) {
-    id coord = VFCoordinator();
-    if (!coord) return 0;
-    SEL sel = NSSelectorFromString(@"recentAppLayouts");
-    if (![coord respondsToSelector:sel]) return 0;
-    NSArray *layouts = ((id (*)(id, SEL))objc_msgSend)(coord, sel);
-    return [layouts isKindOfClass:[NSArray class]] ? layouts.count : 0;
+    return VFRecentLayoutsSafe().count;
 }
 
 static void VFCaptureSafeTopInset(UIView *host) {
@@ -108,6 +103,7 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
     if (!(L.headerH > 16.0) || L.headerH > 40.0) L.headerH = 26.0;
     CGFloat st = VFCurrentSafeTopInset();
     CGFloat extraTop = (st > 20.5) ? (st - 20.0) : 0.0;
+    CGFloat safeBot = (gVFSafeBottomInset > 0.5) ? gVFSafeBottomInset : 0.0;
 
     if (gVFMode == VF_MODE_CAPSULE) {
         NSInteger sel = VFClampedSelected(count);
@@ -160,7 +156,7 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
         }
         L.gapY = 18.0;
         L.topInset = 54.0 + extraTop;
-        L.bottomInset = 18.0;
+        L.bottomInset = 18.0 + safeBot;
         L.rowPitch = L.headerH + L.cellH + L.gapY;
         L.staggerY = L.rowPitch * 0.47;
         if (L.rows == 0) {
@@ -192,8 +188,8 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
         L.marginX = (b.size.width - 2.0 * L.cellW - L.gapX) * 0.5;
     }
     L.gapY = 20.0;
-    L.topInset = 54.0 + extraTop;
-    L.bottomInset = 18.0;
+    L.topInset = 80.0 + extraTop;
+    L.bottomInset = 18.0 + safeBot;
     L.rowPitch = L.headerH + L.cellH + L.gapY;
     if (L.rows == 0) {
         L.contentH = b.size.height;

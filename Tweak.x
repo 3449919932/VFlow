@@ -779,7 +779,7 @@ static void VFLockVerticalNativeCards(UIView *root) {
         if (vw && !CGAffineTransformIsIdentity(vw.transform)) vw.transform = CGAffineTransformIdentity;
     }
         gVFHostView = self.view;
-    if (!gVFClearPresented) gVFSelectedIndex = 0;
+    VFResolveSelectedIndex();
     VFHideHUD();
     VFEnsureHostCardPan(self.view);
     %orig;

@@ -28,6 +28,7 @@ static int gVFCapsuleRevealGen = 0;
 static void VFCapsuleRevealChrome(UIView *host, int gen, double startTime);
 
 static void VFCapsuleLog(NSString *fmt, ...) {
+    if (!gVFEnableLog) return;
     va_list ap;
     va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -38,6 +39,22 @@ static void VFCapsuleLog(NSString *fmt, ...) {
         [[NSFileManager defaultManager] createFileAtPath:kVFCapsuleLogPath contents:nil attributes:nil];
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kVFCapsuleLogPath];
     if (fh) { @try { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; } @catch (__unused NSException *e) {} }
+}
+
+static void VFCapsuleClearLog(void) {
+    @try {
+        NSData *empty = [NSData data];
+        [[NSFileManager defaultManager] createFileAtPath:kVFCapsuleLogPath contents:empty attributes:nil];
+    } @catch (__unused NSException *e) {}
+}
+
+static void VFCapsuleCopyLog(void) {
+    @try {
+        NSString *contents = [NSString stringWithContentsOfFile:kVFCapsuleLogPath encoding:NSUTF8StringEncoding error:nil];
+        if (!contents) contents = @"";
+        if (contents.length > 64000) contents = [contents substringFromIndex:contents.length - 64000];
+        [UIPasteboard generalPasteboard].string = contents;
+    } @catch (__unused NSException *e) {}
 }
 
 static NSString *VFCapsuleAppName(NSString *bid) {
@@ -793,13 +810,21 @@ static void VFCapsuleLayout(UIView *host) {
     UILabel *hint = gVFCapsuleHint;
     if (hint) hint.frame = CGRectMake(0.0, MAX(26.0, safeTop + 16.0), W, 18.0);
     CGFloat sb = (gVFSafeBottomInset > 0.5) ? gVFSafeBottomInset : 16.0;
+    if (@available(iOS 11.0, *)) {
+        if (host.safeAreaInsets.bottom > sb) sb = host.safeAreaInsets.bottom;
+        if (host.window && host.window.safeAreaInsets.bottom > sb) sb = host.window.safeAreaInsets.bottom;
+    }
     UIView *bar = gVFCapsuleBar;
-    // Clear-all ✕ + memory text side by side directly below the two cards.
+    // Clear-all ✕ + memory text side by side, anchored above the bottom icon bar so the
+    // row follows every screen size and home-indicator inset instead of a fixed offset.
     VFLayout L = VFLayoutMake(VFRecentAppCount(), host.bounds, 26.0, gVFNativeScale);
     CGFloat cardBottom = L.topInset + L.headerH + L.cellH;
     CGFloat rowH = 34.0;
     CGFloat controlGap = (L.gapY > 1.0) ? L.gapY : MAX(14.0, H * 0.022);
-    CGFloat rowY = cardBottom + controlGap;
+    CGFloat bottomGap = MAX(8.0, H * 0.012);
+    CGFloat barY = H - sb - bottomGap - 72.0;
+    CGFloat rowY = barY - rowH - 12.0;
+    if (rowY < cardBottom + controlGap) rowY = cardBottom + controlGap;
     if (gVFCapsuleMemoryLabel) gVFCapsuleMemoryLabel.text = VFMemoryString();
     CGSize memSize = CGSizeMake(0.0, 0.0);
     if (gVFCapsuleMemoryLabel && gVFCapsuleMemoryLabel.text.length) {
@@ -817,8 +842,6 @@ static void VFCapsuleLayout(UIView *host) {
         gVFCapsuleMemoryLabel.frame = CGRectMake(rowX + clearD + gap, rowY + (rowH - 18.0) * 0.5, memW, 18.0);
     }
 
-    CGFloat bottomGap = MAX(8.0, H * 0.012);
-    CGFloat barY = H - sb - bottomGap - 72.0;
     if (bar) {
         bar.frame = CGRectMake(8.0, barY, W - 16.0, 72.0);
         if (gVFCapsuleBarScroll) gVFCapsuleBarScroll.frame = bar.bounds;
@@ -843,6 +866,7 @@ static void VFCapsuleSyncVisibility(UIView *root, NSString *why) {
         VFCapsuleHide();
         return;
     }
+    if (!gVFCapsuleVisible) VFResolveSelectedIndex();
     VFCapsuleEnsure(hv);
     VFCapsuleLayout(hv);
     VFCapsuleRebuildBar(hv);
@@ -979,12 +1003,3 @@ static BOOL VFCapsulePointInBar(UIView *root, CGPoint p) {
     return NO;
 }
 
-// Safe wrapper used by capsule layer before VFCard.inc is compiled.
-static NSArray *VFRecentLayoutsSafe(void) {
-    id coord = VFCoordinator();
-    if (!coord) return @[];
-    SEL s = NSSelectorFromString(@"recentAppLayouts");
-    if (![coord respondsToSelector:s]) return @[];
-    id a = ((id (*)(id, SEL))objc_msgSend)(coord, s);
-    return [a isKindOfClass:[NSArray class]] ? a : @[];
-}
