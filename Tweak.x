@@ -543,6 +543,19 @@ static void VFLockSingleCard(UIView *card) {
         objc_setAssociatedObject(pan, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [card addGestureRecognizer:pan];
     }
+    // 横屏旋转包装层里 host 级 pan 可能接不到卡片触摸；在卡片容器上再挂一个非 host pan，
+    // 保证直接落在卡片上的滑动不会因为 host 坐标/层级错位而完全无反应。
+    if (nativeVertical && !objc_getAssociatedObject(card, "VFlowCardPan")) {
+        objc_setAssociatedObject(card, "VFlowCardPan", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIPanGestureRecognizer *cardPan = [[UIPanGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleCardPan:)];
+        cardPan.delegate = [VFTapProxy shared];
+        cardPan.cancelsTouchesInView = NO;
+        cardPan.delaysTouchesBegan = NO;
+        cardPan.delaysTouchesEnded = NO;
+        cardPan.maximumNumberOfTouches = 1;
+        objc_setAssociatedObject(cardPan, "VFlowOwned", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [card addGestureRecognizer:cardPan];
+    }
     // vgrid9: own single-tap recognizer on every card container. Single tap always
     // opens the app; it does not depend on SpringBoard's internal card tap gesture.
     if (nativeVertical && !objc_getAssociatedObject(card, "VFlowCardTap")) {
@@ -636,6 +649,11 @@ static void VFLockVerticalNativeCards(UIView *root) {
     %orig(killable);
 }
 
+- (void)setAppLayout:(id)appLayout {
+    %orig(appLayout);
+    VFDiagDumpContainer(self, @"setAppLayout");
+}
+
 %end
 
 // SpringBoard re-applies alpha on card containers during its layout passes; intercept
@@ -655,7 +673,26 @@ static void VFLockVerticalNativeCards(UIView *root) {
 
 - (void)layoutSubviews {
     %orig;
-    if (gEnabled && !gVFExiting && !objc_getAssociatedObject(self, "VFlowCardLocked")) VFLockSingleCard((UIView *)self);
+    UIView *selfView = (UIView *)self;
+    if (gEnabled && !gVFExiting && !objc_getAssociatedObject(self, "VFlowCardLocked")) VFLockSingleCard(selfView);
+    if (selfView.alpha <= 0.05 || selfView.hidden) {
+        NSNumber *stamp = objc_getAssociatedObject(self, "VFlowDiagLayoutStamp");
+        double now = CFAbsoluteTimeGetCurrent();
+        if (!stamp || now - stamp.doubleValue > 0.5) {
+            objc_setAssociatedObject(self, "VFlowDiagLayoutStamp", @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            VFDiagDumpContainer(self, @"layout-stale");
+        }
+    }
+}
+
+- (void)prepareForReuse {
+    %orig;
+    VFDiagDumpContainer(self, @"prepareForReuse");
+}
+
+- (void)removeFromSuperview {
+    %orig;
+    VFDiagDumpContainer(self, @"removeFromSuperview");
 }
 
 - (void)setAlpha:(CGFloat)alpha {
@@ -744,6 +781,18 @@ static void VFLockVerticalNativeCards(UIView *root) {
     }
 }
 
+- (void)switcherContentController:(id)contentController layoutStateTransitionDidEndWithTransitionContext:(id)context {
+    %orig;
+    if (!gEnabled || !gVFNativeGrid || !gVFVerticalGrid || gVFExiting || gClearing) return;
+    UIView *host = gVFHostView;
+    if (!host) return;
+    VFClearSyncVisibility(host, @"transition-end");
+    if (gVFMode == VF_MODE_CAPSULE) {
+        VFCapsuleRebuildBar(host);
+        VFCapsuleLayout(host);
+    }
+}
+
 %end
 
 %hook SBFluidSwitcherViewController
@@ -779,7 +828,9 @@ static void VFLockVerticalNativeCards(UIView *root) {
         if (vw && !CGAffineTransformIsIdentity(vw.transform)) vw.transform = CGAffineTransformIdentity;
     }
         gVFHostView = self.view;
-    VFResolveSelectedIndex();
+    // 6.2: every fresh switcher appearance starts at the most recent matched app;
+    // fall back to index 0 when no recent-app stamp can be matched.
+    gVFSelectedIndex = VFIndexForMostRecentLayout();
     VFHideHUD();
     VFEnsureHostCardPan(self.view);
     %orig;
@@ -875,6 +926,18 @@ static void VFLockVerticalNativeCards(UIView *root) {
     %orig(mgr, gesture);
     if (gEnabled && gVFNativeGrid && gVFVerticalGrid && !gVFExiting && !gClearing && gVFHostView)
         VFClearSyncVisibility(gVFHostView, @"gest-end");
+}
+
+- (void)switcherContentController:(id)contentController layoutStateTransitionDidEndWithTransitionContext:(id)context {
+    %orig;
+    if (!gEnabled || !gVFNativeGrid || !gVFVerticalGrid || gVFExiting || gClearing) return;
+    UIView *host = gVFHostView;
+    if (!host) return;
+    VFClearSyncVisibility(host, @"transition-end");
+    if (gVFMode == VF_MODE_CAPSULE) {
+        VFCapsuleRebuildBar(host);
+        VFCapsuleLayout(host);
+    }
 }
 
 // Every switcher->app / Home-button dismiss funnels through these three selectors.

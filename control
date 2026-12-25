@@ -1,8 +1,8 @@
 Package: com.vflow.tweak
 Name: VFlow 三合一后台
-Version: 6.2.6
+Version: 6.3.3
 Architecture: iphoneos-arm64e
-Description: VFlow 6.2.6 残留层级深读诊断包：保留 ivar 类型守卫，卡片树递归到 L6、窗口树到 L4，并显式记录已知 overlay/header/footer/closeBox ivar 的 nil 或非视图状态。提供 RootHide（arm64e）与 Rootless（arm64）两个版本。
+Description: VFlow 6.3.3：修复横屏下双排 5.0、时间线、胶囊删除单张卡片时，宿主手势与卡片手势重复收到结束回调导致同排/相邻第二张卡也被删除的问题；仅收紧手势所有权判定，布局和其他逻辑不变。提供 RootHide（arm64e）与 Rootless（arm64）两个版本。
 Maintainer: 大飞鱼
 Author: 大飞鱼
 Section: Tweaks

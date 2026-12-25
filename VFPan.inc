@@ -162,19 +162,23 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
 
     CGFloat scale = win.screen ? win.screen.scale : [UIScreen mainScreen].scale;
     if (scale < 1.0) scale = 1.0;
-    // vgrid10: rapid consecutive deletes can leave a previous card overlay flying
-    // over the window; hide those exit overlays while taking this card's screenshot
-    // so they never get baked into the new overlay.
+    // 6.2.7: a prior delete overlay must not reappear after the new overlay is
+    // captured. Drop it before screenshot instead of hiding and restoring it.
     NSMutableArray *hiddenExits = nil;
     for (UIView *sv in win.subviews) {
         if (objc_getAssociatedObject(sv, "VFlowExitOverlay") && !sv.hidden) {
             if (!hiddenExits) hiddenExits = [NSMutableArray array];
             [hiddenExits addObject:sv];
-            sv.hidden = YES;
         }
     }
     UIImage *full = VFCaptureWindowImage(win);
-    for (UIView *sv in hiddenExits) sv.hidden = NO;
+    for (UIView *sv in hiddenExits) {
+        [sv.layer removeAllAnimations];
+        sv.hidden = YES;
+        sv.alpha = 0.0;
+        [sv removeFromSuperview];
+        objc_setAssociatedObject(sv, "VFlowExitOverlay", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (!full || !full.CGImage) return nil;
 
     UIImageView *cardView = VFCropImageView(full, rect, rect, scale);
@@ -197,14 +201,129 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
     return container;
 }
 
+// 6.2.1: capsule drag overlay includes the app icon/name header above the card, so
+// the icon and card always move together as one floating piece. Header is rendered
+// on its own transparent background so no wallpaper patch travels with it.
+// 6.2.30: in landscape the header lives inside SpringBoard's orientation wrapper, so
+// its local bounds/axes are rotated relative to the window. A plain snapshotView keeps
+// that local orientation and forcing it into the window-space frame stretched the icon
+// into a thin horizontal smear. Render the layer with the actual header->window
+// transform so the snapshot is always upright in window coordinates.
+static UIView *VFCapsuleHeaderSnapshot(UIView *header, CGRect relFrame, CGRect unionWinRect) {
+    if (!header) return nil;
+    UIWindow *win = header.window;
+    if (!win) return nil;
+    UIImage *img = nil;
+    @try {
+        CGFloat sc = win.screen ? win.screen.scale : [UIScreen mainScreen].scale;
+        if (sc < 1.0) sc = 1.0;
+        CGPoint origin = CGPointMake(CGRectGetMinX(header.bounds), CGRectGetMinY(header.bounds));
+        CGPoint o = [header convertPoint:origin toView:win];
+        CGPoint ux = [header convertPoint:CGPointMake(origin.x + 1.0, origin.y) toView:win];
+        CGPoint uy = [header convertPoint:CGPointMake(origin.x, origin.y + 1.0) toView:win];
+        CGAffineTransform t = CGAffineTransformMake(ux.x - o.x, ux.y - o.y,
+                                                     uy.x - o.x, uy.y - o.y,
+                                                     o.x - unionWinRect.origin.x,
+                                                     o.y - unionWinRect.origin.y);
+        VFDiagLog(@"CAP-HDR bounds=(%.1fx%.1f) win=(%.1fx%.1f) rel=(%.1fx%.1f) rot=(%.2f,%.2f)",
+                  header.bounds.size.width, header.bounds.size.height,
+                  unionWinRect.size.width, unionWinRect.size.height,
+                  relFrame.size.width, relFrame.size.height,
+                  (double)t.a, (double)t.b);
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = sc; fmt.opaque = NO;
+        UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:relFrame.size format:fmt];
+        img = [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            CGContextRef c = ctx.CGContext;
+            CGContextSaveGState(c);
+            CGContextConcatCTM(c, t);
+            [header.layer renderInContext:c];
+            CGContextRestoreGState(c);
+        }];
+    } @catch (__unused NSException *e) { img = nil; }
+    if (!img || !img.CGImage) return nil;
+    UIImageView *iv = [[UIImageView alloc] initWithImage:img];
+    iv.frame = relFrame;
+    iv.userInteractionEnabled = NO;
+    return iv;
+}
+
+static UIView *VFCapsuleCaptureOverlay(UIView *card, UIView **outHeader, CGRect *outWinRect) {
+    if (outHeader) *outHeader = nil;
+    UIWindow *win = card.window;
+    if (!win) return nil;
+    CGRect cr = [card convertRect:card.bounds toView:win];
+    if (CGRectIsEmpty(cr) || cr.size.width < 4.0 || cr.size.height < 4.0) return nil;
+    UIView *header = VFFindHeaderForCard(card, win);
+    CGRect hr = CGRectZero;
+    if (header) {
+        hr = [header convertRect:header.bounds toView:win];
+        if (CGRectIsEmpty(hr) || hr.size.width < 4.0 || hr.size.height < 2.0) header = nil;
+    }
+    CGRect unionRect = cr;
+    if (header) unionRect = CGRectUnion(unionRect, hr);
+    if (outWinRect) *outWinRect = unionRect;
+
+    CGFloat scale = win.screen ? win.screen.scale : [UIScreen mainScreen].scale;
+    if (scale < 1.0) scale = 1.0;
+    NSMutableArray *hiddenExits = nil;
+    for (UIView *sv in win.subviews) {
+        if (objc_getAssociatedObject(sv, "VFlowExitOverlay") && !sv.hidden) {
+            if (!hiddenExits) hiddenExits = [NSMutableArray array];
+            [hiddenExits addObject:sv];
+        }
+    }
+    UIImage *full = VFCaptureWindowImage(win);
+    for (UIView *sv in hiddenExits) {
+        [sv.layer removeAllAnimations];
+        sv.hidden = YES;
+        sv.alpha = 0.0;
+        [sv removeFromSuperview];
+        objc_setAssociatedObject(sv, "VFlowExitOverlay", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!full || !full.CGImage) return nil;
+
+    UIImageView *cardView = VFCropImageView(full, cr, unionRect, scale);
+    if (!cardView) return nil;
+    CGFloat rad = VFCardVisualCornerRadius(card, cr);
+    cardView.image = VFRoundCornerImage(cardView.image, rad);
+
+    UIView *container = [[UIView alloc] initWithFrame:unionRect];
+    container.backgroundColor = [UIColor clearColor];
+    container.userInteractionEnabled = NO;
+    [container addSubview:cardView];
+
+    if (header) {
+        CGRect relHdr = CGRectMake(hr.origin.x - unionRect.origin.x,
+                                   hr.origin.y - unionRect.origin.y,
+                                   hr.size.width, hr.size.height);
+        UIView *hdrSnap = VFCapsuleHeaderSnapshot(header, relHdr, unionRect);
+        if (hdrSnap) [container addSubview:hdrSnap];
+    }
+
+    if (rad > 0.3) {
+        CGRect relCard = CGRectMake(cr.origin.x - unionRect.origin.x,
+                                    cr.origin.y - unionRect.origin.y,
+                                    cr.size.width, cr.size.height);
+        container.layer.shadowColor = [UIColor blackColor].CGColor;
+        container.layer.shadowOpacity = 0.32f;
+        container.layer.shadowRadius = 12.0;
+        container.layer.shadowOffset = CGSizeMake(0.0, 6.0);
+        container.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:relCard cornerRadius:rad].CGPath;
+    }
+    if (outHeader) *outHeader = header;
+    return container;
+}
+
 static void VFLoadPrefs(void) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kVFPrefsPath];
     if (![d isKindOfClass:[NSDictionary class]]) d = nil;
     gEnabled = YES;
     gShowMemory = d[@"showMemory"] ? [d[@"showMemory"] boolValue] : NO;
+    gShowCapsuleMemory = d[@"showCapsuleMemory"] ? [d[@"showCapsuleMemory"] boolValue] : YES;
     gShowClear = d[@"showClear"] ? [d[@"showClear"] boolValue] : YES;
     gShowCustomBg = d[@"customBg"] ? [d[@"customBg"] boolValue] : YES;
-    gVFEnableLog = d[@"enableLog"] ? [d[@"enableLog"] boolValue] : YES;
+    gEnableLog = d[@"enableLog"] ? [d[@"enableLog"] boolValue] : YES;
     NSInteger mode = VF_MODE_CAPSULE;
     if (d[@"mode"]) mode = [d[@"mode"] integerValue];
     if (mode < VF_MODE_GRID || mode > VF_MODE_CAPSULE) mode = VF_MODE_CAPSULE;
@@ -213,6 +332,9 @@ static void VFLoadPrefs(void) {
     else if (gVFMode == VF_MODE_TIMELINE) gVFNativeScale = 0.420;
     else gVFNativeScale = 0.42;
     gVFAppLastUsed = [NSMutableDictionary dictionary];
+    VFDiagLog(@"boot prefs mode=%ld showMemory=%d showCapsuleMemory=%d showClear=%d customBg=%d",
+              (long)gVFMode, gShowMemory ? 1 : 0, gShowCapsuleMemory ? 1 : 0,
+              gShowClear ? 1 : 0, gShowCustomBg ? 1 : 0);
     id savedUsed = d[@"appLastUsed"];
     if ([savedUsed isKindOfClass:[NSDictionary class]]) {
         for (id k in (NSDictionary *)savedUsed) {
@@ -232,8 +354,10 @@ static void VFSavePrefs(void) {
             used[k] = @([(NSDate *)dt timeIntervalSince1970]);
         }
     }
-    NSDictionary *d = @{ @"showMemory": @(gShowMemory), @"showClear": @(gShowClear),
-                         @"customBg": @(gShowCustomBg), @"enableLog": @(gVFEnableLog),
+    NSDictionary *d = @{ @"showMemory": @(gShowMemory),
+                         @"showCapsuleMemory": @(gShowCapsuleMemory),
+                         @"showClear": @(gShowClear),
+                         @"customBg": @(gShowCustomBg), @"enableLog": @(gEnableLog),
                          @"mode": @(gVFMode), @"appLastUsed": used ?: @{} };
     [d writeToFile:kVFPrefsPath atomically:YES];
 }

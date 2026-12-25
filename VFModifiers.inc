@@ -136,7 +136,8 @@ static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
 
 // vgrid1: grid content height = rows * rowPitch + insets.
 static CGSize VFGridContentSize(void) {
-    CGRect b = [UIScreen mainScreen].bounds;
+    CGRect b = gVFHostView ? gVFHostView.bounds : [UIScreen mainScreen].bounds;
+    if (b.size.width < 1.0 || b.size.height < 1.0) b = [UIScreen mainScreen].bounds;
     if (gVFMode == VF_MODE_CAPSULE) return b.size;
     NSUInteger count = gVFCachedCount;
     if (count == 0) return b.size;
@@ -162,8 +163,7 @@ static double SettingsScaledAppExposeValue(double native) {
     return native * CardScaleFactorForStyle();
 }
 static BOOL IsLandscape(void) {
-    CGSize size = [UIScreen mainScreen].bounds.size;
-    return size.width > size.height;
+    return VFDecideLandscapeOrientation(CGRectZero, gVFHostView);
 }
 static double SpacingMultiplier(BOOL vertical) {
     double value = 0.0;

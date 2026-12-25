@@ -25,6 +25,7 @@
 #import <stdio.h>
 #import <math.h>
 #import <unistd.h>
+#import <dispatch/dispatch.h>
 
 #pragma mark - State
 
@@ -45,6 +46,7 @@ static NSUInteger gVFCachedCount = 0;
 #define VF_MODE_CAPSULE 2
 static NSInteger gVFMode = VF_MODE_CAPSULE;
 static CGFloat gVFNativeScale = 0.42;     // default per-mode scale (set in VFLoadPrefs)
+static BOOL gVFLayoutLandscape = NO;
 static CGFloat gVFLastGridOffsetY = 0.0;
 static CGFloat gVFSafeTopInset = 0.0;   // 4.54: real top safe area (Dynamic Island ~59pt, SE3 20pt)
 static CGFloat gVFSafeBottomInset = 0.0; // home-indicator safe area for ratio layout on full-screen iPhones
@@ -70,12 +72,7 @@ static __weak UILabel *gVFCapsuleHint = nil;
 static __weak UILabel *gVFCapsuleArrow = nil;
 static __weak UIButton *gVFCapsuleClearButton = nil;
 static __weak UILabel *gVFCapsuleMemoryLabel = nil;
-static __weak UIView *gVFCapsuleGradient = nil;
-static NSString *const kVFCapsuleLogPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.log";
 
-static void VFCapsuleLog(NSString *fmt, ...);
-static void VFCapsuleClearLog(void);
-static void VFCapsuleCopyLog(void);
 static void VFCapsuleEnsure(UIView *host);
 static void VFCapsuleLayout(UIView *host);
 static void VFCapsuleSyncVisibility(UIView *root, NSString *why);
@@ -83,18 +80,15 @@ static void VFCapsuleHide(void);
 static void VFCapsuleRebuildBar(UIView *host);
 static void VFCapsuleRequestRelayout(UIView *host);
 static void VFCapsuleAfterDelete(NSInteger oldIndex);
+static void VFCapsuleResetCaches(BOOL clearSavedSnapCache);
 static void VFSelectIndex(NSInteger idx, BOOL logIt);
-static void VFSelectDelta(NSInteger delta);
 static BOOL VFCapsulePointInBar(UIView *root, CGPoint p);
 static NSString *VFLayoutBundleID(id layout);
-static NSArray *VFRecentLayoutsSafe(void);
-static NSString *VFFrontmostBundleID(void);
-static NSInteger VFSelectedLayoutIndex(void);
-static void VFResolveSelectedIndex(void);
 static void VFClearAllApps(void);
 static void VFStampAppLastUsed(NSString *bid, NSDate *when);
 static void VFSavePrefs(void);
 static void VFClearSyncVisibility(UIView *root, NSString *why);
+static NSInteger VFIndexForMostRecentLayout(void);
 static void VFSwitchMode(NSInteger mode);
 static void VFCustomBackgroundSync(UIView *host);
 static NSString *VFMemoryString(void);
@@ -112,12 +106,15 @@ static __weak UIView *gVFHostView = nil;
 // Horizontal swipe-to-delete state (window-coordinate screenshot overlay).
 static BOOL gVFPanActive = NO;
 static NSInteger gVFPanIdx = -1;
+static id gVFPanLayoutItem = nil;
 static UIView *gVFPanTargetCard = nil;        // vgrid11: card captured by host-level pan
 static int gVFPanMode = 0;              // 0=undecided, 1=delete(horizontal), 2=scroll(vertical)
 static UIView *gVFPanCard = nil;        // real card container hidden during drag
 static CGFloat gVFPanCardAlpha = 1.0;
 static UIView *gVFPanOverlay = nil;     // rounded screenshot card being dragged
 static CGPoint gVFPanHomeCenter = {0.0, 0.0};
+static CGFloat gVFPanStartDX = 0.0;     // 6.2: anchor translation when overlay activates
+static CGFloat gVFPanStartDY = 0.0;
 static UIView *gVFPanHeader = nil;      // app icon + name header (hidden while dragging)
 static CGFloat gVFPanHeaderAlpha = 1.0;
 static NSMutableArray *gVFPanScrolls = nil;
@@ -128,19 +125,19 @@ static UIView *gVFPanReturnCard = nil;
 static CGFloat gVFPanReturnAlpha = 1.0;
 static UIView *gVFPanReturnHeader = nil;
 static CGFloat gVFPanReturnHeaderAlpha = 1.0;
+static __weak UIGestureRecognizer *gVFPanOwner = nil;
 
 static BOOL VFViewIsInCard(UIView *v, UIView *stop);
 static BOOL VFAuthSwitcherVisible(UIView *host);
 static UIView *VFCardContainerAtPoint(UIView *host, CGPoint p);
 static void VFEnsureHostCardPan(UIView *host);
 static void VFLockSingleCard(UIView *card);
-// vgrid17: single bottom-centre ✕ clear-all button (no gear, no memory text).
-// vgrid18: lifecycle-safe hide (the switcher VC's view lifecycle doesn't fire on native
+// Lifecycle-safe hide (the switcher VC's view lifecycle doesn't fire on native
 // card->app dismiss, so the ✕ used to stay floating above the opened app).
 static NSString *const kVFPrefsPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.plist";
-static BOOL gShowMemory = NO;   // 右上角内存文字（默认关）
+static BOOL gShowMemory = NO;   // 双排/时间线右上角内存文字（默认关）
+static BOOL gShowCapsuleMemory = YES; // 胶囊底部内存文字（默认开，保持旧版显示行为）
 static BOOL gShowClear = YES;   // 底部 ✕ 清空按钮（默认开）
-static BOOL gVFEnableLog = YES; // 诊断日志开关（默认开，可在设置里关闭）
 static UIButton *gVFClearButton = nil;
 static UILabel *gVFMemoryLabel = nil;
 static UIButton *gVFGearButton = nil;
@@ -148,8 +145,10 @@ static UIView *gVFSettingsView = nil;
 static UISwitch *gVFMemorySwitch = nil;
 static UISwitch *gVFClearSwitch = nil;
 static UISwitch *gVFCustomBgSwitch = nil;
-static UISwitch *gVFLogSwitch = nil;
 static BOOL gShowCustomBg = YES;
+static UISwitch *gVFLogSwitch = nil;
+static BOOL gEnableLog = YES;
+static UILabel *gVFToastLabel = nil;
 static UILabel *gVFHintLabel = nil;
 static BOOL gVFSettingsShown = NO;
 static __weak UIView *gVFClearAnchorWeak = nil;
@@ -171,21 +170,274 @@ static void VFClearOwnSetScrollEnabled(UIScrollView *sv, BOOL en) {
     sv.scrollEnabled = en;
     gVFClearOwnScrollWrite--;
 }
-static void VFClearAllApps(void);
-static void VFStampAppLastUsed(NSString *bid, NSDate *when);
-static void VFSavePrefs(void);
-static void VFClearSyncVisibility(UIView *root, NSString *why);
-static void VFSwitchMode(NSInteger mode);
-static void VFCustomBackgroundSync(UIView *host);
 static void VFHideHUD(void);
 static void VFClearHideForLeave(void);
 static void VFLayoutHUD(UIView *host);
 static UIView *VFClearAnchorView(UIView *root);
 static BOOL VFClearSwitcherOnScreen(UIView *root);
-static void VFClearSyncVisibility(UIView *root, NSString *why);
 static BOOL VFPointInHUD(UIView *root, CGPoint p);
-static void VFSavePrefs(void);
-static NSString *VFMemoryString(void);
+
+#pragma mark - Diagnostic layer (6.2.3 read-only probe)
+// 只记录层级、frame、alpha、hidden、transform 和 bundleID；不改视图状态。
+static NSString *const kVFFlowVersion = @"6.3.3";
+static NSString *const kVFDiagLogPath = @"/var/mobile/Library/Preferences/com.vflow.tweak.log";
+static BOOL gVFDiagEnabled = YES;
+
+static BOOL VFDiagActive(void) {
+    return gVFDiagEnabled && gEnableLog;
+}
+
+static void VFDiagWriteLine(NSString *line) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *paths = @[
+        kVFDiagLogPath,
+        @"/var/jb/var/mobile/Library/Preferences/com.vflow.tweak.log"
+    ];
+    for (NSString *path in paths) {
+        if (![fm fileExistsAtPath:path]) {
+            NSString *dir = [path stringByDeletingLastPathComponent];
+            if ([fm fileExistsAtPath:dir]) {
+                [fm createFileAtPath:path contents:nil attributes:nil];
+            }
+        }
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) continue;
+        @try {
+            [fh seekToEndOfFile];
+            [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        } @catch (__unused NSException *e) {}
+        [fh closeFile];
+    }
+}
+
+static void VFDiagLog(NSString *fmt, ...) {
+    if (!VFDiagActive() || !fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *line = [NSString stringWithFormat:@"[%12.3f] VFlow %@ %@\n", CFAbsoluteTimeGetCurrent(), kVFFlowVersion, msg];
+    VFDiagWriteLine(line);
+}
+
+static id VFDiagIvarObject(id obj, const char *name) {
+    if (!obj || !name) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(obj), name);
+    if (!ivar) return nil;
+    const char *type = ivar_getTypeEncoding(ivar);
+    if (!type || !(type[0] == '@' || type[0] == '#')) return nil;
+    return object_getIvar(obj, ivar);
+}
+
+static NSString *VFDiagBidForLayout(id layout) {
+    if (!layout) return nil;
+    SEL direct = @selector(bundleIdentifier);
+    if ([layout respondsToSelector:direct]) {
+        id bid = ((id (*)(id, SEL))objc_msgSend)(layout, direct);
+        if ([bid isKindOfClass:[NSString class]] && [(NSString *)bid length]) return bid;
+    }
+    id item = nil;
+    SEL center = @selector(centerItem);
+    SEL all = @selector(allItems);
+    if ([layout respondsToSelector:center]) item = ((id (*)(id, SEL))objc_msgSend)(layout, center);
+    if (!item && [layout respondsToSelector:all]) {
+        NSArray *items = ((NSArray * (*)(id, SEL))objc_msgSend)(layout, all);
+        if ([items isKindOfClass:[NSArray class]] && items.count > 0) item = items.firstObject;
+    }
+    if (!item) return nil;
+    if ([item respondsToSelector:direct]) {
+        id bid = ((id (*)(id, SEL))objc_msgSend)(item, direct);
+        if ([bid isKindOfClass:[NSString class]] && [(NSString *)bid length]) return bid;
+    }
+    return nil;
+}
+
+static CGRect VFDiagHostFrame(UIView *v, UIView *host) {
+    if (!v) return CGRectZero;
+    UIView *anchor = host ?: v.window;
+    if (!anchor) return v.bounds;
+    @try { return [v convertRect:v.bounds toView:anchor]; }
+    @catch (__unused NSException *e) { return v.bounds; }
+}
+
+static NSString *VFDiagDescribe(UIView *v, UIView *host) {
+    if (!v) return @"nil";
+    CGRect r = VFDiagHostFrame(v, host);
+    CGAffineTransform t = v.transform;
+    NSString *sp = v.superview ? NSStringFromClass([v.superview class]) : @"-";
+    NSString *exitMark = objc_getAssociatedObject(v, "VFlowExitOverlay") ? @" exit=1" : @"";
+    return [NSString stringWithFormat:@"%@ frame=(%.1f,%.1f %.1fx%.1f) alpha=%.2f hidden=%d clips=%d super=%@ transform=(%.3f,%.3f,%.3f,%.3f,%.1f,%.1f)%@",
+            NSStringFromClass([v class]),
+            r.origin.x, r.origin.y, r.size.width, r.size.height,
+            v.alpha, v.hidden, v.clipsToBounds, sp,
+            t.a, t.b, t.c, t.d, t.tx, t.ty, exitMark];
+}
+
+static BOOL VFDiagIsCardContainer(NSString *cn) {
+    if (!cn || [cn containsString:@"Header"] || [cn containsString:@"Icon"]) return NO;
+    return [cn containsString:@"SnapshotItemContainer"] ||
+           [cn containsString:@"FluidSwitcherItemContainer"] ||
+           [cn containsString:@"ItemContainer"];
+}
+
+static void VFDiagDumpIvars(id obj) {
+    if (!obj) return;
+    const char *known[] = {
+        "_iconOverlayView", "_iconAndLabelHeader", "_iconAndLabelFooter",
+        "_closeBox", "_blurView", "_shadowView", "_pageView",
+        "_killScrollView", "_contentClippingView", "_window", NULL
+    };
+    Class cls = object_getClass(obj);
+    while (cls && cls != [NSObject class]) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *name = ivar_getName(ivars[i]);
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            // 只读取对象/类类型 ivar；标量、BOOL、数值、结构体 ivar 不能当成 id 调用 isKindOfClass。
+            if (!type || !(type[0] == '@' || type[0] == '#')) continue;
+            id value = nil;
+            @try { value = object_getIvar(obj, ivars[i]); } @catch (__unused NSException *e) {}
+            if (!value) continue;
+            if ([value isKindOfClass:[UIView class]]) {
+                VFDiagLog(@"  ivar %@[%s] -> %@", @(name ?: ""), type ?: "?",
+                          VFDiagDescribe((UIView *)value, gVFHostView));
+            } else {
+                NSString *cn = @(object_getClassName(value) ?: "?");
+                VFDiagLog(@"  ivar %@[%s] -> %@ (non-view)", @(name ?: ""), type ?: "?", cn);
+            }
+        }
+        if (ivars) free(ivars);
+        cls = class_getSuperclass(cls);
+    }
+    for (unsigned int i = 0; known[i]; i++) {
+        Ivar ivar = class_getInstanceVariable(object_getClass(obj), known[i]);
+        if (!ivar) continue;
+        const char *type = ivar_getTypeEncoding(ivar);
+        if (!type || !(type[0] == '@' || type[0] == '#')) continue;
+        id value = nil;
+        @try { value = object_getIvar(obj, ivar); } @catch (__unused NSException *e) {}
+        if (!value) {
+            VFDiagLog(@"  ivar %@[%s] = nil", @(known[i]), type ?: "?");
+        } else if ([value isKindOfClass:[UIView class]]) {
+            VFDiagLog(@"  ivar %@[%s] -> %@", @(known[i]), type ?: "?",
+                      VFDiagDescribe((UIView *)value, gVFHostView));
+        }
+    }
+}
+
+static void VFDiagDumpViewTree(UIView *root, UIView *host, NSInteger depth, NSInteger level) {
+    if (!root || depth < 0) return;
+    VFDiagLog(@"  L%ld %@", (long)level, VFDiagDescribe(root, host));
+    if (depth == 0) return;
+    for (UIView *sub in root.subviews) {
+        VFDiagDumpViewTree(sub, host, depth - 1, level + 1);
+    }
+}
+
+static void VFDiagDumpContainer(id container, NSString *event) {
+    if (!VFDiagActive() || !container) return;
+    id layout = VFDiagIvarObject(container, "_appLayout");
+    NSString *bid = VFDiagBidForLayout(layout);
+    VFDiagLog(@"EVENT %@ container=%@ bid=%@ self=%@", event,
+              NSStringFromClass(object_getClass(container)), bid,
+              VFDiagDescribe((UIView *)container, gVFHostView));
+    VFDiagDumpIvars(container);
+    VFDiagDumpViewTree((UIView *)container, gVFHostView, 6, 0);
+}
+
+static void VFDiagDumpGlobals(void) {
+    NSArray *pairs = @[
+        @[@"gVFPanOverlay", gVFPanOverlay ?: [NSNull null]],
+        @[@"gVFPanReturnOverlay", gVFPanReturnOverlay ?: [NSNull null]],
+        @[@"gVFPanCard", gVFPanCard ?: [NSNull null]],
+        @[@"gVFPanReturnCard", gVFPanReturnCard ?: [NSNull null]],
+        @[@"gVFPanHeader", gVFPanHeader ?: [NSNull null]],
+        @[@"gVFPanReturnHeader", gVFPanReturnHeader ?: [NSNull null]],
+    ];
+    for (NSArray *pair in pairs) {
+        NSString *name = pair[0];
+        id value = pair[1];
+        if ([value isKindOfClass:[UIView class]]) {
+            VFDiagLog(@"GLOBAL %@ -> %@", name, VFDiagDescribe((UIView *)value, gVFHostView));
+        } else {
+            VFDiagLog(@"GLOBAL %@ = nil", name);
+        }
+    }
+}
+
+static void VFDiagDescribeNamedView(NSString *name, id value, UIView *host) {
+    if ([value isKindOfClass:[UIView class]]) {
+        VFDiagLog(@"HUDDUMP %@ -> %@", name, VFDiagDescribe((UIView *)value, host));
+    } else {
+        VFDiagLog(@"HUDDUMP %@ = nil", name);
+    }
+}
+
+static void VFDiagDumpHUDState(NSString *why) {
+    if (!VFDiagActive()) return;
+    UIView *host = gVFHostView;
+    VFDiagLog(@"HUDDUMP why=%@ mode=%ld presented=%d dismissed=%d exiting=%d clearing=%d",
+              why ?: @"?", (long)gVFMode, (int)gVFClearPresented, (int)gVFClearDismissed,
+              (int)gVFExiting, (int)gClearing);
+    VFDiagDescribeNamedView(@"gVFClearAnchor", gVFClearAnchorWeak, host);
+    VFDiagDescribeNamedView(@"gVFClearButton", gVFClearButton, host);
+    VFDiagDescribeNamedView(@"gVFMemoryLabel", gVFMemoryLabel, host);
+    VFDiagDescribeNamedView(@"gVFGearButton", gVFGearButton, host);
+    VFDiagDescribeNamedView(@"gVFSettingsView", gVFSettingsView, host);
+    VFDiagDescribeNamedView(@"gVFToastLabel", gVFToastLabel, host);
+    VFDiagDescribeNamedView(@"gVFCapsuleBg", gVFCapsuleBg, host);
+    VFDiagDescribeNamedView(@"gVFCapsuleBar", gVFCapsuleBar, host);
+    VFDiagDescribeNamedView(@"gVFCapsuleBarScroll", gVFCapsuleBarScroll, host);
+    VFDiagDescribeNamedView(@"gVFCapsuleHint", gVFCapsuleHint, host);
+    VFDiagDescribeNamedView(@"gVFCapsuleArrow", gVFCapsuleArrow, host);
+    VFDiagDescribeNamedView(@"gVFCapsuleClearButton", gVFCapsuleClearButton, host);
+    VFDiagDescribeNamedView(@"gVFCapsuleMemoryLabel", gVFCapsuleMemoryLabel, host);
+}
+
+static void VFDiagDumpWindows(NSString *event) {
+    VFDiagLog(@"EVENT %@ windows", event);
+    id app = [UIApplication sharedApplication];
+    if (!app) return;
+    NSArray *windows = [app windows];
+    for (UIWindow *win in windows) {
+        VFDiagLog(@"WINDOW %@", VFDiagDescribe(win, nil));
+        VFDiagDumpViewTree(win, nil, 4, 0);
+    }
+}
+
+static void VFDiagDumpHost(NSString *event, BOOL full) {
+    if (!VFDiagActive()) return;
+    VFDiagDumpGlobals();
+    if (full) {
+        VFDiagDumpWindows(event);
+        return;
+    }
+    UIView *host = gVFHostView;
+    if (!host) return;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+    int visited = 0;
+    while (stack.count > 0 && visited < 1200) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        visited++;
+        NSString *cn = NSStringFromClass([v class]);
+        if (VFDiagIsCardContainer(cn)) {
+            VFDiagDumpContainer(v, event);
+            continue;
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+}
+
+static void VFDiagScheduleDump(NSString *event, NSTimeInterval delay, BOOL full) {
+    if (!VFDiagActive()) return;
+    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC));
+    dispatch_after(when, dispatch_get_main_queue(), ^{
+        VFDiagDumpHost(event, full);
+    });
+}
+
 #pragma mark - Pan scroll freeze / pan state cleanup
 
 static void VFRestorePanScroll(void) {
@@ -246,6 +498,8 @@ static void VFFinishPanReturn(void) {
 // Clear all drag state, remove the overlay and unhide the real card. Safe to repeat.
 static void VFCancelPanOverlay(void) {
     gVFPanTargetCard = nil;
+    gVFPanStartDX = 0.0;
+    gVFPanStartDY = 0.0;
     VFFinishPanReturn();
     VFRestorePanScroll();
     if (gVFPanOverlay) { [gVFPanOverlay removeFromSuperview]; gVFPanOverlay = nil; }
@@ -267,4 +521,24 @@ static void VFCancelPanOverlay(void) {
     gVFPanIdx = -1;
     gVFPanMode = 0;
     gVFPanActive = NO;
+    gVFPanOwner = nil;
+}
+
+// 6.2.7: A prior delete's screenshot overlay can still be flying when the next
+// swipe starts. Drop those orphan exit overlays before the new card overlay is
+// captured, so an old card corner cannot stack on top of the freshly relaid-out card.
+static void VFDropOrphanExitOverlays(UIWindow *win) {
+    if (!win) return;
+    NSMutableArray *orphans = [NSMutableArray array];
+    for (UIView *sv in win.subviews) {
+        if (objc_getAssociatedObject(sv, "VFlowExitOverlay")) [orphans addObject:sv];
+    }
+    if (orphans.count > 0) VFDiagLog(@"drop-orphan-exit-overlays count=%lu", (unsigned long)orphans.count);
+    for (UIView *ov in orphans) {
+        [ov.layer removeAllAnimations];
+        ov.alpha = 0.0;
+        ov.hidden = YES;
+        [ov removeFromSuperview];
+        objc_setAssociatedObject(ov, "VFlowExitOverlay", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }

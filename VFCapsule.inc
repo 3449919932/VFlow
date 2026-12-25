@@ -9,7 +9,6 @@
 
 static CAGradientLayer *gVFCapsuleGradientLayer = nil;
 static NSArray *gVFCapsuleLastBIDs = nil;
-static UIPanGestureRecognizer *gVFCapsuleHostPan = nil;
 static BOOL gVFCapsuleBarDragging = NO;
 static NSArray *VFRecentLayoutsSafe(void);
 static NSInteger VFCapsuleNearestIndex(UIScrollView *sc);
@@ -26,36 +25,6 @@ static NSMutableSet *gVFCapsuleBlankBIDs = nil;
 static BOOL gVFCapsuleChromeShown = NO;
 static int gVFCapsuleRevealGen = 0;
 static void VFCapsuleRevealChrome(UIView *host, int gen, double startTime);
-
-static void VFCapsuleLog(NSString *fmt, ...) {
-    if (!gVFEnableLog) return;
-    va_list ap;
-    va_start(ap, fmt);
-    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    NSString *line = [NSString stringWithFormat:@"%.3f %@\n", CFAbsoluteTimeGetCurrent(), s];
-    NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:kVFCapsuleLogPath])
-        [[NSFileManager defaultManager] createFileAtPath:kVFCapsuleLogPath contents:nil attributes:nil];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kVFCapsuleLogPath];
-    if (fh) { @try { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; } @catch (__unused NSException *e) {} }
-}
-
-static void VFCapsuleClearLog(void) {
-    @try {
-        NSData *empty = [NSData data];
-        [[NSFileManager defaultManager] createFileAtPath:kVFCapsuleLogPath contents:empty attributes:nil];
-    } @catch (__unused NSException *e) {}
-}
-
-static void VFCapsuleCopyLog(void) {
-    @try {
-        NSString *contents = [NSString stringWithContentsOfFile:kVFCapsuleLogPath encoding:NSUTF8StringEncoding error:nil];
-        if (!contents) contents = @"";
-        if (contents.length > 64000) contents = [contents substringFromIndex:contents.length - 64000];
-        [UIPasteboard generalPasteboard].string = contents;
-    } @catch (__unused NSException *e) {}
-}
 
 static NSString *VFCapsuleAppName(NSString *bid) {
     if (!bid.length) return @"应用";
@@ -174,6 +143,16 @@ static UIImage *VFCapsuleCaptureView(UIView *v) {
         }];
     } @catch (__unused NSException *e) { img = nil; }
     return img;
+}
+
+static void VFCapsuleResetCaches(BOOL clearSavedSnapCache) {
+    if (!gVFCapsuleSnapChecked) gVFCapsuleSnapChecked = [NSMutableSet set];
+    if (!gVFCapsuleBlankBIDs) gVFCapsuleBlankBIDs = [NSMutableSet set];
+    [gVFCapsuleSnapChecked removeAllObjects];
+    [gVFCapsuleBlankBIDs removeAllObjects];
+    if (clearSavedSnapCache && gVFCapsuleSnapCache) [gVFCapsuleSnapCache removeAllObjects];
+    gVFCapsuleLastBIDs = nil;
+    gVFCapsuleSnapRefreshPending = NO;
 }
 
 static BOOL VFCapsuleImageIsBlank(UIImage *img) {
@@ -359,11 +338,9 @@ static void VFCapsuleRefreshSnapshots(UIView *host) {
                 objc_setAssociatedObject(card, "VFlowFallbackSnap", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             VFCapsuleSaveSnap(bid, shot);
-            VFCapsuleLog(@"snap %@ HIT -> saved", bid);
         } else {
             [gVFCapsuleBlankBIDs addObject:bid];
             VFCapsuleShowFallback(card, bid);
-            VFCapsuleLog(@"snap %@ BLANK -> fallback", bid);
         }
     }
 }
@@ -434,15 +411,12 @@ static void VFCapsuleScheduleSnapshotRefresh(UIView *host) {
 
 @implementation VFCapsuleTarget
 - (void)iconTapped:(UIButton *)b {
-    NSString *bid = b.accessibilityIdentifier;
     NSInteger idx = (NSInteger)b.tag;
-    VFCapsuleLog(@"icon tap idx=%ld bid=%@", (long)idx, bid ?: @"?");
     if (idx >= 0 && idx < (NSInteger)VFRecentAppCount()) {
         VFOpenCardAtIndex(idx);
     }
 }
 - (void)clearTapped:(UIButton *)b {
-    VFCapsuleLog(@"clear-all tap");
     VFCancelPanOverlay();
     VFClearAllApps();
 }
@@ -457,7 +431,6 @@ static void VFCapsuleScheduleSnapshotRefresh(UIView *host) {
         // Live-follow while the icon strip is dragged/decelerating: cards above must
         // update immediately instead of waiting for scroll end.
         gVFSelectedIndex = idx;
-        VFCapsuleLog(@"bar live select idx=%ld", (long)idx);
         VFCapsuleRequestRelayout(gVFHostView);
     }
 }
@@ -755,8 +728,10 @@ static void VFCapsuleEnsure(UIView *host) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.94];
         btn.layer.cornerRadius = 17.0;
+        btn.layer.borderColor = [UIColor colorWithWhite:0.0 alpha:0.25].CGColor;
+        btn.layer.borderWidth = 1.0;
         btn.layer.shadowColor = [UIColor blackColor].CGColor;
-        btn.layer.shadowOpacity = 0.20;
+        btn.layer.shadowOpacity = 0.34;
         btn.layer.shadowRadius = 7.0;
         btn.layer.shadowOffset = CGSizeMake(0.0, 2.0);
         UIImage *xmark = [UIImage systemImageNamed:@"xmark"
@@ -779,12 +754,14 @@ static void VFCapsuleEnsure(UIView *host) {
     if (!gVFCapsuleMemoryLabel || gVFCapsuleMemoryLabel.superview != host) {
         if (gVFCapsuleMemoryLabel) [gVFCapsuleMemoryLabel removeFromSuperview];
         UILabel *m = [[UILabel alloc] initWithFrame:CGRectZero];
-        m.backgroundColor = [UIColor clearColor];
-        m.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+        m.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+        m.textColor = [UIColor colorWithWhite:1.0 alpha:0.96];
         m.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightMedium];
-        m.textAlignment = NSTextAlignmentLeft;
+        m.textAlignment = NSTextAlignmentCenter;
         m.lineBreakMode = NSLineBreakByClipping;
         m.userInteractionEnabled = NO;
+        m.layer.cornerRadius = 17.0;
+        m.layer.masksToBounds = YES;
         m.layer.shadowColor = [UIColor blackColor].CGColor;
         m.layer.shadowOpacity = 0.65;
         m.layer.shadowRadius = 3.0;
@@ -808,15 +785,20 @@ static void VFCapsuleLayout(UIView *host) {
         if (@available(iOS 11.0, *)) safeTop = host.safeAreaInsets.top;
     }
     UILabel *hint = gVFCapsuleHint;
-    if (hint) hint.frame = CGRectMake(0.0, MAX(26.0, safeTop + 16.0), W, 18.0);
+    CGFloat hintY = MAX(6.0, safeTop + 4.0);
+    if (W > H) {
+        // 横屏胶囊：顶部提示与卡片 Header 图标间距不足时，把提示收向屏幕上沿；
+        // 只按实际高度比例上移，不写死机型坐标；竖屏保持原基线。
+        CGFloat edgeY = MAX(4.0, H * 0.016);
+        if (edgeY < hintY) hintY = edgeY;
+    }
+    if (hint) hint.frame = CGRectMake(0.0, hintY, W, 18.0);
     CGFloat sb = (gVFSafeBottomInset > 0.5) ? gVFSafeBottomInset : 16.0;
     if (@available(iOS 11.0, *)) {
         if (host.safeAreaInsets.bottom > sb) sb = host.safeAreaInsets.bottom;
         if (host.window && host.window.safeAreaInsets.bottom > sb) sb = host.window.safeAreaInsets.bottom;
     }
     UIView *bar = gVFCapsuleBar;
-    // Clear-all ✕ + memory text side by side, anchored above the bottom icon bar so the
-    // row follows every screen size and home-indicator inset instead of a fixed offset.
     VFLayout L = VFLayoutMake(VFRecentAppCount(), host.bounds, 26.0, gVFNativeScale);
     CGFloat cardBottom = L.topInset + L.headerH + L.cellH;
     CGFloat rowH = 34.0;
@@ -825,29 +807,32 @@ static void VFCapsuleLayout(UIView *host) {
     CGFloat barY = H - sb - bottomGap - 72.0;
     CGFloat rowY = barY - rowH - 12.0;
     if (rowY < cardBottom + controlGap) rowY = cardBottom + controlGap;
+    CGFloat arrowY = barY - 23.0;
+    VFDiagLog(@"CAP-LAYOUT host=(%.1fx%.1f) bounds=(%.1fx%.1f) cell=(%.1fx%.1f) card=(%.1fx%.1f) top=%.1f bottom=%.1f rowY=%.1f barY=%.1f gap=%.1f hintY=%.1f",
+              W, H, L.bounds.size.width, L.bounds.size.height, L.cellW, L.cellH,
+              L.cardW, L.cardH, L.topInset, cardBottom, rowY, barY, controlGap, hintY);
     if (gVFCapsuleMemoryLabel) gVFCapsuleMemoryLabel.text = VFMemoryString();
     CGSize memSize = CGSizeMake(0.0, 0.0);
-    if (gVFCapsuleMemoryLabel && gVFCapsuleMemoryLabel.text.length) {
+    if (gShowCapsuleMemory && gVFCapsuleMemoryLabel && gVFCapsuleMemoryLabel.text.length) {
         memSize = [gVFCapsuleMemoryLabel.text sizeWithAttributes:@{ NSFontAttributeName: gVFCapsuleMemoryLabel.font }];
     }
-    CGFloat memW = MIN(ceil(memSize.width) + 2.0, W - 120.0);
+    CGFloat memW = gShowCapsuleMemory ? MIN(ceil(memSize.width) + 20.0, W - 120.0) : 0.0;
     CGFloat clearD = 34.0;
     CGFloat gap = 10.0;
-    CGFloat totalW = clearD + gap + memW;
+    CGFloat totalW = clearD + (gShowCapsuleMemory ? (gap + memW) : 0.0);
     CGFloat rowX = (W - totalW) * 0.5;
     if (gVFCapsuleClearButton) {
         gVFCapsuleClearButton.frame = CGRectMake(rowX, rowY, clearD, clearD);
     }
-    if (gVFCapsuleMemoryLabel) {
-        gVFCapsuleMemoryLabel.frame = CGRectMake(rowX + clearD + gap, rowY + (rowH - 18.0) * 0.5, memW, 18.0);
+    if (gVFCapsuleMemoryLabel && gShowCapsuleMemory) {
+        gVFCapsuleMemoryLabel.frame = CGRectMake(rowX + clearD + gap, rowY, memW, rowH);
     }
-
     if (bar) {
         bar.frame = CGRectMake(8.0, barY, W - 16.0, 72.0);
         if (gVFCapsuleBarScroll) gVFCapsuleBarScroll.frame = bar.bounds;
     }
     if (gVFCapsuleArrow) {
-        gVFCapsuleArrow.frame = CGRectMake((W - 22.0) * 0.5, barY - 23.0, 22.0, 18.0);
+        gVFCapsuleArrow.frame = CGRectMake((W - 22.0) * 0.5, arrowY, 22.0, 18.0);
     }
     if (bar && bar.superview == host) [host bringSubviewToFront:bar];
     if (gVFCapsuleArrow && gVFCapsuleArrow.superview == host) [host bringSubviewToFront:gVFCapsuleArrow];
@@ -866,17 +851,20 @@ static void VFCapsuleSyncVisibility(UIView *root, NSString *why) {
         VFCapsuleHide();
         return;
     }
-    if (!gVFCapsuleVisible) VFResolveSelectedIndex();
     VFCapsuleEnsure(hv);
+    BOOL wasVisible = gVFCapsuleVisible;
+    if (!wasVisible) gVFSelectedIndex = 0;
     VFCapsuleLayout(hv);
     VFCapsuleRebuildBar(hv);
-    BOOL wasVisible = gVFCapsuleVisible;
     if (gVFCapsuleBg) gVFCapsuleBg.hidden = !gShowCustomBg;
     if (gVFCapsuleBar) gVFCapsuleBar.hidden = NO;
     if (gVFCapsuleHint) gVFCapsuleHint.hidden = NO;
     if (gVFCapsuleArrow) gVFCapsuleArrow.hidden = NO;
     if (gVFCapsuleClearButton) gVFCapsuleClearButton.hidden = NO;
-    if (gVFCapsuleMemoryLabel) gVFCapsuleMemoryLabel.hidden = NO;
+    if (gVFCapsuleMemoryLabel) {
+        gVFCapsuleMemoryLabel.hidden = !gShowCapsuleMemory;
+        if (gShowCapsuleMemory && gVFCapsuleChromeShown) gVFCapsuleMemoryLabel.alpha = 1.0;
+    }
     gVFCapsuleVisible = YES;
     if (!wasVisible) {
         // Fresh show: keep chrome hidden until the native cards are actually on screen,
@@ -892,18 +880,19 @@ static void VFCapsuleSyncVisibility(UIView *root, NSString *why) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             VFCapsuleRevealChrome(wh, gen, st);
         });
+        // 6.2: one follow-up relayout once the switcher is on screen, so card frames
+        // always match the freshly reset selection/model order.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *h = wh;
+            if (!h || !gVFCapsuleVisible || gen != gVFCapsuleRevealGen) return;
+            VFCapsuleRequestRelayout(h);
+        });
     } else if (gVFCapsuleChromeShown) {
         VFCapsuleScheduleSnapshotRefresh(hv);
-    }
-    static NSString *lastWhy = nil;
-    if (!lastWhy || ![lastWhy isEqualToString:why ?: @""]) {
-        lastWhy = [why copy];
-        VFCapsuleLog(@"show capsule (%@) count=%lu sel=%ld", why ?: @"?", (unsigned long)VFRecentAppCount(), (long)gVFSelectedIndex);
     }
 }
 
 static void VFCapsuleHide(void) {
-    if (gVFCapsuleVisible) VFCapsuleLog(@"hide capsule");
     gVFCapsuleVisible = NO;
     gVFCapsuleRevealGen++;
     gVFCapsuleChromeShown = NO;
@@ -958,25 +947,17 @@ static void VFSelectIndex(NSInteger idx, BOOL logIt) {
         return;
     }
     gVFSelectedIndex = idx;
-    NSString *bid = nil;
     NSArray *layouts = VFRecentLayoutsSafe();
-    if (idx < (NSInteger)layouts.count) bid = VFLayoutBundleID(layouts[(NSUInteger)idx]);
-    if (logIt) VFCapsuleLog(@"select idx=%ld/%ld bid=%@", (long)idx, (long)n, bid ?: @"?");
+    if (idx < (NSInteger)layouts.count) {
+        (void)VFLayoutBundleID(layouts[(NSUInteger)idx]);
+    }
     VFCapsuleRequestRelayout(gVFHostView);
-}
-
-static void VFSelectDelta(NSInteger delta) {
-    NSInteger n = (NSInteger)VFRecentAppCount();
-    if (n <= 0) return;
-    NSInteger idx = gVFSelectedIndex + delta;
-    if (idx < 0) idx = n - 1;
-    if (idx >= n) idx = 0;
-    VFSelectIndex(idx, YES);
 }
 
 static void VFCapsuleAfterDelete(NSInteger oldIndex) {
     if (gVFMode != VF_MODE_CAPSULE) return;
     NSUInteger remain = VFRecentAppCount();
+    VFCapsuleResetCaches(NO);
     if (remain == 0) {
         gVFSelectedIndex = 0;
         VFCapsuleHide();
@@ -985,7 +966,6 @@ static void VFCapsuleAfterDelete(NSInteger oldIndex) {
     if ((NSUInteger)oldIndex >= remain) oldIndex = (NSInteger)remain - 1;
     if (oldIndex < 0) oldIndex = 0;
     gVFSelectedIndex = oldIndex;
-    VFCapsuleLog(@"after delete remain=%lu sel=%ld", (unsigned long)remain, (long)gVFSelectedIndex);
     VFCapsuleRequestRelayout(gVFHostView);
 }
 
@@ -1003,3 +983,12 @@ static BOOL VFCapsulePointInBar(UIView *root, CGPoint p) {
     return NO;
 }
 
+// Safe wrapper used by capsule layer before VFCard.inc is compiled.
+static NSArray *VFRecentLayoutsSafe(void) {
+    id coord = VFCoordinator();
+    if (!coord) return @[];
+    SEL s = NSSelectorFromString(@"recentAppLayouts");
+    if (![coord respondsToSelector:s]) return @[];
+    id a = ((id (*)(id, SEL))objc_msgSend)(coord, s);
+    return [a isKindOfClass:[NSArray class]] ? a : @[];
+}

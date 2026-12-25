@@ -50,10 +50,9 @@ static NSInteger VFCardIndexForView(UIView *card, UIView *host) {
     VFLayout L = VFLayoutMake(count, host.bounds, 26.0, gVFNativeScale);
     CGRect cr = [card convertRect:card.bounds toView:host];
     CGPoint q = CGPointMake(CGRectGetMidX(cr), CGRectGetMidY(cr));
-    NSRange vis = VFDisplayedRange(count);
     NSInteger best = -1;
     CGFloat bestD = CGFLOAT_MAX;
-    for (NSUInteger i = vis.location; i < vis.location + vis.length; i++) {
+    for (NSUInteger i = 0; i < count; i++) {
         CGRect cell = VFCellFrame(L, i, oy);
         CGFloat d = hypot(q.x - CGRectGetMidX(cell), q.y - CGRectGetMidY(cell));
         if (d < bestD) { bestD = d; best = (NSInteger)i; }
@@ -62,19 +61,33 @@ static NSInteger VFCardIndexForView(UIView *card, UIView *host) {
     return best;
 }
 
+static UIView *VFAncestorCardFromHit(UIView *hit, UIView *root) {
+    UIView *a = hit;
+    while (a && a != root) {
+        if (VFIsCardContainerClass(NSStringFromClass([a class])) && !a.hidden && a.alpha > 0.05) return a;
+        a = a.superview;
+    }
+    return nil;
+}
+
 // Strict card-at-point lookup: the point must be inside a real visible card container.
 // Blank space (including the gaps between cards and the header band above a card)
 // returns -1 -> blank tap -> return to Home.
-static UIView *VFCardContainerAtPoint(UIView *host, CGPoint p) {
-    if (!host) return nil;
-    UIView *hitCard = nil;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+static UIView *VFCardContainerAtRoot(UIView *root, CGPoint p) {
+    if (!root) return nil;
+    // Prefer the system hit-test path: it respects orientation wrappers, transforms
+    // and disabled interaction views that a manual frame scan can miss in landscape.
+    UIView *systemHit = [root hitTest:p withEvent:nil];
+    UIView *hitCard = VFAncestorCardFromHit(systemHit, root);
+    if (hitCard) return hitCard;
+
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
     int visited = 0;
     while (stack.count > 0 && visited < 1500) {
         UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
         NSString *cn = NSStringFromClass([v class]);
         if (VFIsCardContainerClass(cn) && !v.hidden && v.alpha > 0.05) {
-            CGRect r = [v convertRect:v.bounds toView:host];
+            CGRect r = [v convertRect:v.bounds toView:root];
             if (r.size.width > 6.0 && r.size.height > 6.0 &&
                 CGRectContainsPoint(CGRectInset(r, -1.0, -1.0), p)) {
                 hitCard = v;
@@ -84,6 +97,92 @@ static UIView *VFCardContainerAtPoint(UIView *host, CGPoint p) {
         for (UIView *sub in v.subviews) [stack addObject:sub];
     }
     return hitCard;
+}
+
+static UIView *VFCardContainerAtPoint(UIView *host, CGPoint p) {
+    if (!host) return nil;
+    UIView *hitCard = VFCardContainerAtRoot(host, p);
+    if (hitCard) return hitCard;
+    UIWindow *win = host.window;
+    if (win && win != host) {
+        CGPoint wp = [host convertPoint:p toView:win];
+        hitCard = VFCardContainerAtRoot(win, wp);
+    }
+    return hitCard;
+}
+
+// 6.2: app-icon/name header above a card. Tapping it should open that app instead of
+// being treated as blank space (which used to exit the switcher by mistake).
+static UIView *VFCardHeaderAtPoint(UIView *host, CGPoint p) {
+    if (!host) return nil;
+    UIView *hit = nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+    int visited = 0;
+    while (stack.count > 0 && visited < 1500) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn containsString:@"ItemContainerHeaderView"] && !v.hidden && v.alpha > 0.05) {
+            CGRect r = [v convertRect:v.bounds toView:host];
+            if (r.size.width > 8.0 && r.size.height > 4.0 &&
+                CGRectContainsPoint(CGRectInset(r, -6.0, -6.0), p)) {
+                hit = v;
+                break;
+            }
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    return hit;
+}
+
+// 6.2.27: pan starting on the app icon/name header should drag the same single
+// card, not be treated as a miss. Map the header's slot back to its visible card.
+static UIView *VFCardContainerForHeader(UIView *host, UIView *hdr) {
+    if (!host || !hdr) return nil;
+    NSInteger idx = VFCardIndexForView(hdr, host);
+    if (idx < 0) return nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+    int visited = 0;
+    while (stack.count > 0 && visited < 1500) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+        NSString *cn = NSStringFromClass([v class]);
+        if (VFIsCardContainerClass(cn)) {
+            CGRect r = [v convertRect:v.bounds toView:host];
+            if (!v.hidden && v.alpha > 0.05 && r.size.width > 6.0 && r.size.height > 6.0 &&
+                CGRectIntersectsRect(r, host.bounds) && VFCardIndexForView(v, host) == idx) {
+                return v;
+            }
+            continue;
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    return nil;
+}
+
+static UIView *VFPanCardAtPoint(UIView *host, CGPoint p) {
+    UIView *card = VFCardContainerAtPoint(host, p);
+    if (card) return card;
+    UIView *hdr = VFCardHeaderAtPoint(host, p);
+    if (hdr) return VFCardContainerForHeader(host, hdr);
+    return nil;
+}
+
+// 6.2: guard band around cards so a slightly-off tap near a card edge does not
+// accidentally dismiss the whole switcher.
+static BOOL VFPointNearCard(UIView *host, CGPoint p, CGFloat margin) {
+    if (!host) return NO;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+    int visited = 0;
+    while (stack.count > 0 && visited < 1500) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+        NSString *cn = NSStringFromClass([v class]);
+        if (VFIsCardContainerClass(cn) && !v.hidden && v.alpha > 0.05) {
+            CGRect r = [v convertRect:v.bounds toView:host];
+            if (r.size.width > 6.0 && r.size.height > 6.0 &&
+                CGRectContainsPoint(CGRectInset(r, -margin, -margin), p)) return YES;
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    return NO;
 }
 
 
@@ -107,17 +206,54 @@ static void VFOpenCardAtIndex(NSInteger idx) {
         return;
     }
     
-    // vgrid18: leaving the switcher into an app — overlay chrome must go with it.
+    // vgrid18: leaving the switcher into an app — the ✕ must go with the switcher.
     NSString *bid = VFLayoutBundleID(layout);
     if (bid.length) VFStampAppLastUsed(bid, [NSDate date]);
-    VFCapsuleLog(@"open idx=%ld bid=%@", (long)idx, bid ?: @"?");
+    // 6.2: make the opened app the most recent one so the next switcher open puts
+    // it first (grid/timeline index 0, capsule left card).
+    // 6.2: move the opened app to recents index 0 through SBAppSwitcherModel so its
+// delegate notifications also refresh the live switcher's layout list (calling
+// _addAppLayoutToFront: directly could reorder the bar but leave card indexes stale).
+SEL modelAddFront = NSSelectorFromString(@"addToFront:");
+BOOL movedFront = NO;
+id model = nil;
+@try { model = [coord valueForKey:@"_mainSwitcherModel"]; } @catch (__unused NSException *e) { model = nil; }
+if (!model) { @try { model = [coord valueForKey:@"mainSwitcherModel"]; } @catch (__unused NSException *e) { model = nil; } }
+if (model && [model respondsToSelector:modelAddFront]) {
+    @try { ((void (*)(id, SEL, id))objc_msgSend)(model, modelAddFront, layout); movedFront = YES; }
+    @catch (__unused NSException *e) {}
+}
+if (!movedFront) {
+    SEL frontSel = NSSelectorFromString(@"_addAppLayoutToFront:");
+    if ([coord respondsToSelector:frontSel]) {
+        @try { ((void (*)(id, SEL, id))objc_msgSend)(coord, frontSel, layout); movedFront = YES; }
+        @catch (__unused NSException *e) {}
+    }
+}
+if (!movedFront) {
+    Class vcCls = NSClassFromString(@"SBMainSwitcherViewController");
+    id vc = nil;
+    if (vcCls && [vcCls respondsToSelector:@selector(sharedInstance)])
+        vc = ((id (*)(id, SEL))objc_msgSend)(vcCls, @selector(sharedInstance));
+    SEL frontSel = NSSelectorFromString(@"_addAppLayoutToFront:");
+    if (vc && [vc respondsToSelector:frontSel]) {
+        @try { ((void (*)(id, SEL, id))objc_msgSend)(vc, frontSel, layout); }
+        @catch (__unused NSException *e) {}
+    }
+}
+// Tell active switcher controllers to re-read the reordered layout list now, so the
+// next open cannot pair the new bar order with stale card indexes.
+SEL notifySel = NSSelectorFromString(@"_notifySwitcherControllersAppLayoutsDidChange");
+if (movedFront && [coord respondsToSelector:notifySel]) {
+    @try { ((void (*)(id, SEL))objc_msgSend)(coord, notifySel); }
+    @catch (__unused NSException *e) {}
+}
     VFClearHideForLeave();
     VFCapsuleHide();
     @try {
-        BOOL ok = ((BOOL (*)(id, SEL, id, BOOL, BOOL))objc_msgSend)(coord, ds, layout, NO, YES);
-        VFCapsuleLog(@"open dismiss ret=%d", ok ? 1 : 0);
+        ((void (*)(id, SEL, id, BOOL, BOOL))objc_msgSend)(coord, ds, layout, NO, YES);
     } @catch (NSException *e) {
-        VFCapsuleLog(@"open exception %@", e);
+        
     }
 }
 
@@ -170,90 +306,6 @@ static NSString *VFLayoutBundleID(id layout) {
     return nil;
 }
 
-// Recent-app layout access is the single source used by card selection, HUD and
-// capsule chrome. Other layers must not query coordinator.recentAppLayouts again.
-static NSArray *VFRecentLayoutsSafe(void) {
-    id coord = VFCoordinator();
-    if (!coord) return @[];
-    SEL sel = NSSelectorFromString(@"recentAppLayouts");
-    if (![coord respondsToSelector:sel]) return @[];
-    id obj = nil;
-    @try {
-        obj = ((id (*)(id, SEL))objc_msgSend)(coord, sel);
-    } @catch (NSException *e) { return @[]; }
-    return [obj isKindOfClass:[NSArray class]] ? (NSArray *)obj : @[];
-}
-
-static NSString *VFFrontmostBundleID(void) {
-    id (*msg)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
-    id front = nil;
-
-    @try {
-        Class acCls = NSClassFromString(@"SBApplicationController");
-        id ac = acCls ? ((id (*)(id, SEL))msg)(acCls, @selector(sharedInstance)) : nil;
-        if (ac && [ac respondsToSelector:@selector(frontmostApplication)]) {
-            front = msg(ac, @selector(frontmostApplication));
-        }
-    } @catch (NSException *e) {}
-
-    if (!front) {
-        @try {
-            Class wsCls = NSClassFromString(@"SBMainWorkspace");
-            id ws = wsCls ? ((id (*)(id, SEL))msg)(wsCls, @selector(sharedInstance)) : nil;
-            if (ws && [ws respondsToSelector:@selector(frontmostApplication)]) {
-                front = msg(ws, @selector(frontmostApplication));
-            }
-        } @catch (NSException *e) {}
-    }
-
-    if (!front) {
-        @try {
-            UIApplication *app = [UIApplication sharedApplication];
-            SEL sel = @selector(_accessibilityFrontMostApplication);
-            if (app && [app respondsToSelector:sel]) front = msg(app, sel);
-        } @catch (NSException *e) {}
-    }
-
-    NSString *bid = VFDisplayItemBundleID(front);
-    if (!bid && front) bid = NSStringFromClass([front class]);
-    if ([bid isEqualToString:@"com.apple.springboard"]) return nil;
-    return bid.length ? bid : nil;
-}
-
-static NSInteger VFLayoutIndexForBundleID(NSArray *layouts, NSString *bid) {
-    if (!bid.length || !layouts.count) return -1;
-    for (NSUInteger i = 0; i < layouts.count; i++) {
-        NSString *layoutBid = VFLayoutBundleID(layouts[i]);
-        if ([layoutBid isEqualToString:bid]) return (NSInteger)i;
-    }
-    return -1;
-}
-
-// Selection resolution belongs to the card layer: the capsule left card should
-// follow the app actually behind the switcher, not a hard-coded index zero.
-static NSInteger VFSelectedLayoutIndex(void) {
-    NSString *bid = VFFrontmostBundleID();
-    if (!bid) return -1;
-    return VFLayoutIndexForBundleID(VFRecentLayoutsSafe(), bid);
-}
-
-static void VFResolveSelectedIndex(void) {
-    NSArray *layouts = VFRecentLayoutsSafe();
-    NSUInteger count = layouts.count;
-    if (count == 0) {
-        gVFSelectedIndex = 0;
-        return;
-    }
-
-    NSInteger resolved = VFSelectedLayoutIndex();
-    if (resolved < 0) resolved = gVFSelectedIndex;
-    if (resolved < 0) resolved = 0;
-    if ((NSUInteger)resolved >= count) resolved = (NSInteger)count - 1;
-    gVFSelectedIndex = resolved;
-    NSString *bid = VFLayoutBundleID(layouts[(NSUInteger)resolved]);
-    VFCapsuleLog(@"resolve selected idx=%ld/%lu bid=%@", (long)resolved, (unsigned long)count, bid ?: @"?");
-}
-
 // Index of the current (frontmost) app's card in recentAppLayouts, or -1 when
 // the switcher is over Home (or the app cannot be matched).
 
@@ -288,12 +340,25 @@ static BOOL VFKillCardItem(id item) {
     if (!coord) return NO;
     SEL delSel = NSSelectorFromString(@"deleteAppLayoutForDisplayItem:");
     if (![coord respondsToSelector:delSel]) return NO;
-    BOOL did = YES;
+    Method delMethod = class_getInstanceMethod(object_getClass(coord), delSel);
+    const char *delEnc = delMethod ? method_getTypeEncoding(delMethod) : NULL;
+    BOOL returnsBool = (delEnc && (delEnc[0] == 'B' || delEnc[0] == 'c' || delEnc[0] == 'i'));
+    BOOL did = NO;
     NSInteger oldSel = gVFSelectedIndex;
-    @try { ((void (*)(id, SEL, id))objc_msgSend)(coord, delSel, item); }
-    @catch (NSException *e) { did = NO; }
+    @try {
+        if (returnsBool) {
+            did = ((BOOL (*)(id, SEL, id))objc_msgSend)(coord, delSel, item);
+        } else {
+            ((void (*)(id, SEL, id))objc_msgSend)(coord, delSel, item);
+            did = YES;
+        }
+    } @catch (NSException *e) { did = NO; }
     NSUInteger remain = VFRecentAppCount();
     gVFCachedCount = remain > 0 ? remain : 1;
+    if (did) {
+        VFDiagScheduleDump(@"delete:0.15", 0.15, NO);
+        VFDiagScheduleDump(@"delete:0.45", 0.45, YES);
+    }
     VFCapsuleAfterDelete(oldSel);
     return did;
 }
@@ -327,3 +392,6 @@ static BOOL VFKillCardItem(id item) {
 //             -> retreat style)
 //    All   = dismissAllSwitchersNoninteractivelyAnimated:
 //
+
+
+

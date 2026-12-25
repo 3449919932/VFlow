@@ -60,6 +60,13 @@ static CGFloat VFCurrentSafeTopInset(void) {
 
 static CGFloat VFScaleForIndex(NSUInteger index) {
     if (gVFMode != VF_MODE_TIMELINE) return gVFNativeScale;
+    if (gVFLayoutLandscape) {
+        if (index == 0) return 0.455;
+        if (index == 1) return 0.445;
+        NSUInteger step = (index > 2) ? (index - 2) : 0;
+        if (step > 7) step = 7;
+        return 0.435 - (CGFloat)step * 0.0025;
+    }
     if (index == 0) return 0.420;
     if (index == 1) return 0.405;
     NSUInteger step = (index > 2) ? (index - 2) : 0;
@@ -70,7 +77,8 @@ static CGFloat VFScaleForIndex(NSUInteger index) {
 static CGSize VFCellSize(VFLayout L, NSUInteger index) {
     if (gVFMode == VF_MODE_TIMELINE) {
         CGFloat s = VFScaleForIndex(index);
-        return CGSizeMake(L.fullW * s, L.fullH * s);
+        CGFloat hScale = gVFLayoutLandscape ? (index == 0 ? 0.265 : 0.255) : s;
+        return CGSizeMake(L.fullW * s, L.fullH * hScale);
     }
     return CGSizeMake(L.cellW, L.cellH);
 }
@@ -95,11 +103,55 @@ static NSInteger VFClampedSelected(NSUInteger count) {
 
 static CGRect VFCellFrame(VFLayout L, NSUInteger index, CGFloat scrollY);
 
+// 横/竖屏决策：包装层 bounds 可能仍是竖屏尺寸，不能只按 b 的宽高判断；先看状态栏方向，
+// 再看设备方向，最后才退回视图/screen bounds。
+static BOOL VFDecideLandscapeOrientation(CGRect b, UIView *view) {
+    @try {
+        UIInterfaceOrientation so = [[UIApplication sharedApplication] statusBarOrientation];
+        if (UIInterfaceOrientationIsLandscape(so)) return YES;
+        if (UIInterfaceOrientationIsPortrait(so)) return NO;
+    } @catch (__unused NSException *e) {}
+    @try {
+        UIDeviceOrientation dev = [UIDevice currentDevice].orientation;
+        if (UIDeviceOrientationIsLandscape(dev)) return YES;
+        if (UIDeviceOrientationIsPortrait(dev)) return NO;
+    } @catch (__unused NSException *e) {}
+    if (view && view.bounds.size.width > view.bounds.size.height) return YES;
+    if (b.size.width > b.size.height) return YES;
+    return NO;
+}
+
 static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, CGFloat scale) {
     VFLayout L;
     memset(&L, 0, sizeof(L));
     if (b.size.width < 1.0 || b.size.height < 1.0) b = [UIScreen mainScreen].bounds;
     if (b.size.width < 1.0 || b.size.height < 1.0) b = CGRectMake(0, 0, 375, 667);
+    CGSize screenSize = [UIScreen mainScreen].bounds.size;
+    CGRect rawB = b;
+    BOOL landscape = VFDecideLandscapeOrientation(b, gVFHostView);
+    // 仅横屏：包装层若仍给竖屏宽高，才交换为横屏 bounds；竖屏保持原 bounds 不动。
+    if (landscape && b.size.width < b.size.height) {
+        b.size = CGSizeMake(b.size.height, b.size.width);
+    }
+    // 横屏时部分 SpringBoard 包装层仍给出近正方形/竖屏高度；按本机竖屏宽（即横屏高）收紧，避免卡片被压到底部图标栏。
+    if (landscape && screenSize.width < screenSize.height && b.size.height > screenSize.width) {
+        b.size.height = screenSize.width;
+    }
+    gVFLayoutLandscape = landscape;
+    @try {
+        static NSString *lastOrientKey = nil;
+        UIInterfaceOrientation so = [[UIApplication sharedApplication] statusBarOrientation];
+        UIDeviceOrientation dev = [UIDevice currentDevice].orientation;
+        NSString *key = [NSString stringWithFormat:@"%d|%ld|%ld|%.1fx%.1f|%.1fx%.1f",
+                         (int)landscape, (long)so, (long)dev, rawB.size.width, rawB.size.height,
+                         screenSize.width, screenSize.height];
+        if (![key isEqualToString:lastOrientKey]) {
+            lastOrientKey = key;
+            VFDiagLog(@"VF-ORIENT landscape=%d app=%ld device=%ld raw=(%.1f,%.1f) bounds=(%.1f,%.1f) screen=(%.1f,%.1f)",
+                      (int)landscape, (long)so, (long)dev, rawB.size.width, rawB.size.height,
+                      b.size.width, b.size.height, screenSize.width, screenSize.height);
+        }
+    } @catch (__unused NSException *e) {}
     L.bounds = b;
     L.count = count;
     L.fullW = b.size.width;
@@ -108,18 +160,43 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
     if (!(L.headerH > 16.0) || L.headerH > 40.0) L.headerH = 26.0;
     CGFloat st = VFCurrentSafeTopInset();
     CGFloat extraTop = (st > 20.5) ? (st - 20.0) : 0.0;
+    CGFloat safeBot = (gVFSafeBottomInset > 0.5) ? gVFSafeBottomInset : 0.0;
+    if (landscape) scale = (gVFMode == VF_MODE_CAPSULE) ? 0.360 : (gVFMode == VF_MODE_TIMELINE) ? 0.400 : 0.340;
 
     if (gVFMode == VF_MODE_CAPSULE) {
         NSInteger sel = VFClampedSelected(count);
         NSUInteger shown = VFDisplayedCountFor(count, sel);
         L.rows = shown;
-        if (!(scale > 0.15 && scale < 1.0)) scale = 0.42;
-        L.cellW = L.fullW * scale;
-        L.cellH = L.fullH * scale;
-        L.cardW = L.cellW;
-        L.cardH = L.cellH;
-        L.marginX = 18.0;
-        L.gapX = b.size.width - 2.0 * L.marginX - 2.0 * L.cellW;
+        // 只收胶囊模式的物理横屏尺寸；双排/时间线仍走上面的基线参数，不随这里变化。
+        BOOL capsuleLandscape = landscape || (screenSize.width > screenSize.height);
+        BOOL boundsLandscape = b.size.width > b.size.height;
+        CGFloat longSide = MAX(b.size.width, b.size.height);
+        CGFloat shortSide = MIN(b.size.width, b.size.height);
+        CGFloat physWRatio = capsuleLandscape ? 0.38 : 0.42;
+        CGFloat physHRatio = capsuleLandscape ? 0.34 : 0.42;
+        CGFloat physW = longSide * physWRatio;
+        CGFloat physH = shortSide * physHRatio;
+        if (boundsLandscape) {
+            L.cellW = physW;
+            L.cellH = physH;
+        } else {
+            // 部分包装层仍给竖屏 bounds，父级旋转后宿主 x/y 与物理宽高互换。
+            L.cellW = physH;
+            L.cellH = physW;
+        }
+        if (!(scale > 0.15 && scale < 1.0)) scale = capsuleLandscape ? physWRatio : 0.42;
+        L.cardW = physW;
+        L.cardH = physH;
+        if (capsuleLandscape) {
+            // 横屏按宿主宽/短边计算卡片间距和两侧留白，避免按当前机型固定坐标；
+            // 间距先按比例取，余量不足时只落到安全最小值。
+            CGFloat sideBase = boundsLandscape ? L.fullW : shortSide;
+            L.gapX = MAX(8.0, sideBase * 0.07);
+            L.marginX = MAX(8.0, sideBase * 0.05);
+        } else {
+            L.marginX = 18.0;
+            L.gapX = b.size.width - 2.0 * L.marginX - 2.0 * L.cellW;
+        }
         if (L.gapX < 8.0) L.gapX = 8.0;
         L.gapY = 0.0;
         CGFloat safeTop = (gVFSafeTopInset > 1.0) ? gVFSafeTopInset : 20.0;
@@ -146,9 +223,9 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
 
     if (gVFMode == VF_MODE_TIMELINE) {
         L.rows = (count + 1) / 2;
-        if (!(scale > 0.15 && scale < 1.0)) scale = 0.420;
+        if (!(scale > 0.15 && scale < 1.0)) scale = landscape ? 0.400 : 0.420;
         L.cellW = L.fullW * scale;
-        L.cellH = L.fullH * scale;
+        L.cellH = L.fullH * (landscape ? 0.28 : scale);
         L.cardW = L.cellW;
         L.cardH = L.cellH;
         L.marginX = 12.0;
@@ -158,11 +235,11 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
             L.marginX = (b.size.width - 2.0 * L.cellW - L.gapX) * 0.5;
             if (L.marginX < 6.0) L.marginX = 6.0;
         }
-        L.gapY = 18.0;
-        L.topInset = 54.0 + extraTop;
-        L.bottomInset = 18.0;
+        L.gapY = landscape ? 10.0 : 18.0;
+        L.topInset = (landscape ? 28.0 : 54.0) + extraTop;
+        L.bottomInset = landscape ? 62.0 : 18.0 + safeBot;
         L.rowPitch = L.headerH + L.cellH + L.gapY;
-        L.staggerY = L.rowPitch * 0.47;
+        L.staggerY = L.rowPitch * (landscape ? 0.18 : 0.47);
         if (L.rows == 0) {
             L.contentH = b.size.height;
         } else {
@@ -180,20 +257,25 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
 
     // 5.0 dual-column grid
     L.rows = (count + 1) / 2;
-    if (!(scale > 0.15 && scale < 1.0)) scale = 0.3813;
+
+    // 5.0 dual-column grid
+    L.rows = (count + 1) / 2;
+    if (!(scale > 0.15 && scale < 1.0)) scale = landscape ? 0.455 : 0.3813;
     L.cellW = L.fullW * scale;
-    L.cellH = L.fullH * scale;
+    L.cellH = L.fullH * (landscape ? 0.265 : scale);
     L.cardW = L.cellW;
     L.cardH = L.cellH;
-    L.marginX = 27.5;
+    // 6.3.2: 竖屏双排 5.0 恢复旧版 27.5pt 左右留白，卡片向中间收拢到原先观感；
+    // 横屏继续保持 6.2.26 已确认基线（10pt）不动。
+    L.marginX = landscape ? 10.0 : 27.5;
     L.gapX = b.size.width - 2.0 * L.marginX - 2.0 * L.cellW;
-    if (L.gapX < 14.0) {
-        L.gapX = 14.0;
+    if (L.gapX < 22.0) {
+        L.gapX = 22.0;
         L.marginX = (b.size.width - 2.0 * L.cellW - L.gapX) * 0.5;
     }
-    L.gapY = 20.0;
-    L.topInset = 54.0 + extraTop;
-    L.bottomInset = 18.0;
+    L.gapY = landscape ? 8.0 : 20.0;
+    L.topInset = (landscape ? 20.0 : 80.0) + extraTop;
+    L.bottomInset = landscape ? 58.0 : 18.0 + safeBot;
     L.rowPitch = L.headerH + L.cellH + L.gapY;
     if (L.rows == 0) {
         L.contentH = b.size.height;

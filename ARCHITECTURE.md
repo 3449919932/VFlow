@@ -1,4 +1,4 @@
-# VFlow 6.1 模块结构
+# VFlow 6.3.3 模块结构
 
 `Tweak.x` 负责 #include 业务模块、装配 Logos `%hook` 与 `%ctor` 入口；具体业务逻辑都在各自 `.inc` 中。6.x 在 5.0 双排后台基础上并入时间线（VFlowTimeline 0.1.6）与胶囊双卡（VFlow 5.5）两套实现，由 `gVFMode` 在运行时统一分派。
 
@@ -20,6 +20,7 @@
 
 - `gVFMode`：0 双排 5.0，1 时间线，2 胶囊（默认 2）。
 - `gShowCustomBg`：所有样式共用的自定义背景开关，默认 YES；偏好键 `customBg`。
+- `gShowMemory` / `gShowCapsuleMemory`：双排/时间线与胶囊各自的内存文字开关，互不影响。
 - 背景图片路径：`/var/mobile/Library/Preferences/com.vflow.capsule.bg.jpg`（备用 `.png`）。
 - 偏好文件：`/var/mobile/Library/Preferences/com.vflow.tweak.plist`。
 
