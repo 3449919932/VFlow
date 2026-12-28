@@ -5,6 +5,8 @@
 //   2 = capsule two-card preview
 #pragma mark - Layout (single source of truth)
 
+#include "VFGeometryPure.inc"
+
 typedef struct {
     CGRect bounds;
     NSUInteger count;
@@ -58,7 +60,20 @@ static CGFloat VFCurrentSafeTopInset(void) {
     return gVFSafeTopInset;
 }
 
+// 6.3.12: HUD 与胶囊布局共用同一套顶部安全区解析，避免 host/window 回退不一致导致齿轮与侧栏控件重叠。
+static CGFloat VFResolvedSafeTopInset(UIView *host) {
+    CGFloat st = gVFSafeTopInset;
+    if (st < 1.0 && host) {
+        if (@available(iOS 11.0, *)) {
+            st = host.safeAreaInsets.top;
+            if (st < 1.0 && host.window) st = host.window.safeAreaInsets.top;
+        }
+    }
+    return st;
+}
+
 static CGFloat VFScaleForIndex(NSUInteger index) {
+    if (VFCapsuleSideMode()) return gVFCapsuleCardScale;
     if (gVFMode != VF_MODE_TIMELINE) return gVFNativeScale;
     if (gVFLayoutLandscape) {
         if (index == 0) return 0.455;
@@ -84,19 +99,11 @@ static CGSize VFCellSize(VFLayout L, NSUInteger index) {
 }
 
 static NSUInteger VFDisplayedCountFor(NSUInteger count, NSInteger sel) {
-    if (count == 0) return 0;
-    if (sel < 0) sel = 0;
-    if ((NSUInteger)sel >= count) sel = (NSInteger)count - 1;
-    NSUInteger n = 1;
-    if ((NSUInteger)sel + 1 < count) n = 2;
-    return n;
+    return (NSUInteger)VFGeoDisplayedCount((long long)count, (long long)sel);
 }
 
 static NSInteger VFClampedSelected(NSUInteger count) {
-    if (count == 0) return 0;
-    NSInteger sel = gVFSelectedIndex;
-    if (sel < 0) sel = 0;
-    if ((NSUInteger)sel >= count) sel = (NSInteger)count - 1;
+    NSInteger sel = (NSInteger)VFGeoClampIndex((long long)count, (long long)gVFSelectedIndex);
     gVFSelectedIndex = sel;
     return sel;
 }
@@ -130,28 +137,30 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
     CGRect rawB = b;
     BOOL landscape = VFDecideLandscapeOrientation(b, gVFHostView);
     // 仅横屏：包装层若仍给竖屏宽高，才交换为横屏 bounds；竖屏保持原 bounds 不动。
-    if (landscape && b.size.width < b.size.height) {
-        b.size = CGSizeMake(b.size.height, b.size.width);
-    }
-    // 横屏时部分 SpringBoard 包装层仍给出近正方形/竖屏高度；按本机竖屏宽（即横屏高）收紧，避免卡片被压到底部图标栏。
-    if (landscape && screenSize.width < screenSize.height && b.size.height > screenSize.width) {
-        b.size.height = screenSize.width;
+    // 横屏时部分 SpringBoard 包装层仍给出近正方形/竖屏高度；按本机竖屏宽收紧。
+    double normW = b.size.width, normH = b.size.height;
+    VFGeoNormalizeLandscapeSize(&normW, &normH, screenSize.width, screenSize.height, landscape ? 1 : 0);
+    if (normW != b.size.width || normH != b.size.height) {
+        b.size = CGSizeMake(normW, normH);
     }
     gVFLayoutLandscape = landscape;
-    @try {
-        static NSString *lastOrientKey = nil;
-        UIInterfaceOrientation so = [[UIApplication sharedApplication] statusBarOrientation];
-        UIDeviceOrientation dev = [UIDevice currentDevice].orientation;
-        NSString *key = [NSString stringWithFormat:@"%d|%ld|%ld|%.1fx%.1f|%.1fx%.1f",
-                         (int)landscape, (long)so, (long)dev, rawB.size.width, rawB.size.height,
-                         screenSize.width, screenSize.height];
-        if (![key isEqualToString:lastOrientKey]) {
-            lastOrientKey = key;
-            VFDiagLog(@"VF-ORIENT landscape=%d app=%ld device=%ld raw=(%.1f,%.1f) bounds=(%.1f,%.1f) screen=(%.1f,%.1f)",
-                      (int)landscape, (long)so, (long)dev, rawB.size.width, rawB.size.height,
-                      b.size.width, b.size.height, screenSize.width, screenSize.height);
-        }
-    } @catch (__unused NSException *e) {}
+    if (VFDiagActive()) {
+        @try {
+            static NSString *lastOrientKey = nil;
+            UIInterfaceOrientation so = [[UIApplication sharedApplication] statusBarOrientation];
+            UIDeviceOrientation dev = [UIDevice currentDevice].orientation;
+            // 6.4.2: 日志键只跟方向/屏幕有关，不再包含拖动中实时变化的 raw 尺寸，
+            // 避免每次布局都构造字符串并刷屏写盘。
+            NSString *key = [NSString stringWithFormat:@"%d|%ld|%ld|%.1fx%.1f",
+                             (int)landscape, (long)so, (long)dev, screenSize.width, screenSize.height];
+            if (![key isEqualToString:lastOrientKey]) {
+                lastOrientKey = [key copy];
+                VFDiagLogf(@"VF-ORIENT landscape=%d app=%ld device=%ld raw=(%.1f,%.1f) bounds=(%.1f,%.1f) screen=(%.1fx%.1f)",
+                          (int)landscape, (long)so, (long)dev, rawB.size.width, rawB.size.height,
+                          b.size.width, b.size.height, screenSize.width, screenSize.height);
+            }
+        } @catch (__unused NSException *e) {}
+    }
     L.bounds = b;
     L.count = count;
     L.fullW = b.size.width;
@@ -163,6 +172,66 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
     CGFloat safeBot = (gVFSafeBottomInset > 0.5) ? gVFSafeBottomInset : 0.0;
     if (landscape) scale = (gVFMode == VF_MODE_CAPSULE) ? 0.360 : (gVFMode == VF_MODE_TIMELINE) ? 0.400 : 0.340;
 
+    if (VFCapsuleSideMode()) {
+        // 6.3.12：胶囊选左/右侧图标栏时，复用独立版已验证的竖向双卡 + 侧栏走廊几何；
+        // 底部图标栏的原胶囊基线完全不走这里。
+        NSInteger sel = VFClampedSelected(count);
+        NSUInteger shown = VFDisplayedCountFor(count, sel);
+        L.rows = shown;
+        BOOL capsuleLandscape = landscape || (screenSize.width > screenSize.height);
+        CGFloat W = b.size.width, H = b.size.height;
+        CGFloat resolvedTop = VFResolvedSafeTopInset(gVFHostView);
+        CGFloat sTop = (resolvedTop > 1.0) ? resolvedTop : 20.0;
+        CGFloat sBot = (gVFSafeBottomInset > 0.5) ? gVFSafeBottomInset : 0.0;
+        CGFloat hintY = MAX(6.0, sTop + 4.0);
+        if (W > H) {
+            CGFloat edgeY = MAX(4.0, H * 0.016);
+            if (edgeY < hintY) hintY = edgeY;
+        }
+        CGFloat headerSpace = (L.headerH > 16.0 && L.headerH <= 40.0) ? L.headerH : 26.0;
+        L.headerH = headerSpace;
+        CGFloat bottomGap = MAX(10.0, H * 0.016);
+        CGFloat bottomBound = H - sBot - bottomGap;
+        CGFloat cardTopMin = hintY + 18.0 + 6.0 + headerSpace;
+        CGFloat topInset = MAX(sTop + 30.0, cardTopMin - headerSpace);
+        CGFloat baseCardTop = topInset + headerSpace;
+        CGFloat gapY = MAX(headerSpace + 20.0, H * (capsuleLandscape ? 0.045 : 0.036));
+        CGFloat availH = bottomBound - baseCardTop;
+        CGFloat fitScale = (availH - gapY) / 2.0 / MAX(H, 1.0);
+        CGFloat sc = MIN(kVFCapsuleSideCardScale, fitScale);
+        if (sc < 0.22) sc = 0.22;
+        CGFloat maxCardW = W - 2.0 * (kVFCapsuleSideBarW + 12.0);
+        if (maxCardW < 80.0) maxCardW = MAX(80.0, W - 24.0);
+        if (sc * W > maxCardW) sc = maxCardW / MAX(W, 1.0);
+        CGFloat cellW = W * sc;
+        CGFloat cellH = H * sc;
+        gVFCapsuleCardScale = sc;
+        CGFloat blockH = 2.0 * cellH + gapY;
+        CGFloat freeH = (bottomBound - baseCardTop) - blockH;
+        if (freeH > 0.0) topInset += freeH * 0.5;
+        L.cellW = cellW;
+        L.cellH = cellH;
+        L.cardW = cellW;
+        L.cardH = cellH;
+        // 卡片朝图标栏反方向让位，在卡片与图标栏之间留出竖排 ✕/内存的控制走廊。
+        CGFloat centeredX = (W - cellW) * 0.5;
+        CGFloat wantCorridor = kVFCapsuleSideCorridorW;
+        BOOL sideRight = (gVFCapsuleDock != 2);
+        CGFloat corridorNow = sideRight
+            ? ((W - kVFCapsuleSideBarEdge - kVFCapsuleSideBarW) - (centeredX + cellW))
+            : (centeredX - (kVFCapsuleSideBarEdge + kVFCapsuleSideBarW));
+        CGFloat shift = MAX(0.0, wantCorridor - corridorNow);
+        CGFloat maxShift = MAX(0.0, centeredX - 30.0);
+        if (shift > maxShift) shift = maxShift;
+        L.marginX = sideRight ? (centeredX - shift) : (centeredX + shift);
+        L.gapX = 0.0;
+        L.gapY = gapY;
+        L.topInset = topInset;
+        L.bottomInset = 0.0;
+        L.rowPitch = headerSpace + cellH + gapY;
+        L.contentH = H;
+        return L;
+    }
     if (gVFMode == VF_MODE_CAPSULE) {
         NSInteger sel = VFClampedSelected(count);
         NSUInteger shown = VFDisplayedCountFor(count, sel);
@@ -229,12 +298,10 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
         L.cardW = L.cellW;
         L.cardH = L.cellH;
         L.marginX = 12.0;
-        L.gapX = b.size.width - 2.0 * L.marginX - 2.0 * L.cellW;
-        if (L.gapX < 24.0) {
-            L.gapX = 24.0;
-            L.marginX = (b.size.width - 2.0 * L.cellW - L.gapX) * 0.5;
-            if (L.marginX < 6.0) L.marginX = 6.0;
-        }
+        double timelineMarginOut = L.marginX;
+        L.gapX = VFGeoGapForWidth(b.size.width, L.cellW, L.marginX, 24.0, &timelineMarginOut);
+        L.marginX = timelineMarginOut;
+        if (L.marginX < 6.0) L.marginX = 6.0;
         L.gapY = landscape ? 10.0 : 18.0;
         L.topInset = (landscape ? 28.0 : 54.0) + extraTop;
         L.bottomInset = landscape ? 62.0 : 18.0 + safeBot;
@@ -257,9 +324,6 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
 
     // 5.0 dual-column grid
     L.rows = (count + 1) / 2;
-
-    // 5.0 dual-column grid
-    L.rows = (count + 1) / 2;
     if (!(scale > 0.15 && scale < 1.0)) scale = landscape ? 0.455 : 0.3813;
     L.cellW = L.fullW * scale;
     L.cellH = L.fullH * (landscape ? 0.265 : scale);
@@ -268,25 +332,33 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
     // 6.3.2: 竖屏双排 5.0 恢复旧版 27.5pt 左右留白，卡片向中间收拢到原先观感；
     // 横屏继续保持 6.2.26 已确认基线（10pt）不动。
     L.marginX = landscape ? 10.0 : 27.5;
-    L.gapX = b.size.width - 2.0 * L.marginX - 2.0 * L.cellW;
-    if (L.gapX < 22.0) {
-        L.gapX = 22.0;
-        L.marginX = (b.size.width - 2.0 * L.cellW - L.gapX) * 0.5;
-    }
+    double gridMarginOut = L.marginX;
+    L.gapX = VFGeoGapForWidth(b.size.width, L.cellW, L.marginX, 22.0, &gridMarginOut);
+    L.marginX = gridMarginOut;
     L.gapY = landscape ? 8.0 : 20.0;
     L.topInset = (landscape ? 20.0 : 80.0) + extraTop;
     L.bottomInset = landscape ? 58.0 : 18.0 + safeBot;
     L.rowPitch = L.headerH + L.cellH + L.gapY;
-    if (L.rows == 0) {
-        L.contentH = b.size.height;
-    } else {
-        L.contentH = L.topInset + (CGFloat)L.rows * L.rowPitch - L.gapY + L.bottomInset;
-        if (L.contentH < b.size.height) L.contentH = b.size.height;
-    }
+    L.contentH = VFGeoGridContentHeight((long long)L.rows, L.topInset, L.rowPitch, L.gapY,
+                                        L.bottomInset, b.size.height);
     return L;
 }
 
 static CGRect VFCellFrame(VFLayout L, NSUInteger index, CGFloat scrollY) {
+    if (VFCapsuleSideMode()) {
+        NSUInteger count = L.count;
+        NSInteger sel = VFClampedSelected(count);
+        NSUInteger shown = VFDisplayedCountFor(count, sel);
+        BOOL topCard = (count > 0 && index == (NSUInteger)sel);
+        BOOL bottomCard = (shown == 2 && index == (NSUInteger)sel + 1);
+        if (!topCard && !bottomCard) {
+            return CGRectMake(VFGeoPlaceholderX(L.cellW), -4000.0, L.cellW, L.cellH);
+        }
+        CGFloat x = L.bounds.origin.x + L.marginX;
+        CGFloat y = L.bounds.origin.y + L.topInset + L.headerH - scrollY;
+        if (bottomCard) y += L.cellH + L.gapY;
+        return CGRectMake(x, y, L.cellW, L.cellH);
+    }
     if (gVFMode == VF_MODE_CAPSULE) {
         NSUInteger count = L.count;
         NSInteger sel = VFClampedSelected(count);
@@ -294,7 +366,7 @@ static CGRect VFCellFrame(VFLayout L, NSUInteger index, CGFloat scrollY) {
         BOOL left = (count > 0 && index == (NSUInteger)sel);
         BOOL right = (shown == 2 && index == (NSUInteger)sel + 1);
         if (!left && !right) {
-            return CGRectMake(-4000.0 - L.cellW, -4000.0, L.cellW, L.cellH);
+            return CGRectMake(VFGeoPlaceholderX(L.cellW), -4000.0, L.cellW, L.cellH);
         }
         CGFloat x = left
             ? L.bounds.origin.x + L.marginX
@@ -320,6 +392,19 @@ static CGRect VFCellFrame(VFLayout L, NSUInteger index, CGFloat scrollY) {
     CGFloat x = L.bounds.origin.x + L.marginX + (CGFloat)col * (L.cellW + L.gapX);
     CGFloat y = L.bounds.origin.y + L.topInset + (CGFloat)row * L.rowPitch + L.headerH - scrollY;
     return CGRectMake(x, y, L.cellW, L.cellH);
+}
+
+// 6.4.9: 越界/已删除索引也返回屏外占位，不能把 CGRectZero 交给 SpringBoard，
+// 避免瞬时保留的旧卡片容器被重新放回可见区域并与当前胶囊卡片重叠。
+static CGRect VFCellPlaceholderFrame(VFLayout L) {
+    return CGRectMake(VFGeoPlaceholderX(L.cellW), -4000.0, L.cellW, L.cellH);
+}
+
+static CGRect VFCardPlaceholderFrame(VFLayout L) {
+    CGRect cell = VFCellPlaceholderFrame(L);
+    CGFloat cx = CGRectGetMidX(cell);
+    CGFloat cy = CGRectGetMidY(cell);
+    return CGRectMake(cx - L.fullW * 0.5, cy - L.fullH * 0.5, L.fullW, L.fullH);
 }
 
 static CGRect VFCardFrame(VFLayout L, NSUInteger index, CGFloat scrollY) {

@@ -4,364 +4,7 @@
 
 #pragma mark - Clear-all button / HUD controls
 
-static NSMutableArray *gVFClearPendingItems = nil;
-static NSInteger gVFClearPendingIndex = 0;
-static __weak id gVFClearPendingCoord = nil;
-static NSMutableArray *gVFClearPendingBundleIDs = nil;
-static NSInteger gVFClearPendingBundleIndex = 0;
-static __weak id gVFClearPendingKiller = nil;
-static SEL gVFClearBulkSelector = NULL;
-static void VFClearKillNext(void);
-static void VFClearBulkNext(void);
-static BOOL VFClearSwitcherOnScreen(UIView *root);
-
-static void VFHUDSettingsTapped(void);
-static void VFHUDSettingChanged(NSInteger tag, BOOL isOn);
-static void VFRefreshModeButtons(void);
-static void VFPresentBackgroundPicker(void);
-static void VFCopyDiagLog(void);
-static void VFClearDiagLog(void);
-static void VFShowToast(NSString *text);
-
-@interface VFClearTarget : NSObject
-- (void)clearTapped;
-- (void)gearTapped;
-- (void)settingChanged:(UISwitch *)sw;
-- (void)modeTapped:(UIButton *)btn;
-- (void)bgTapped:(UIButton *)btn;
-- (void)copyLogTapped;
-- (void)clearLogTapped;
-@end
-
-@implementation VFClearTarget
-- (void)clearTapped {
-    VFClearAllApps();
-}
-- (void)gearTapped {
-    VFHUDSettingsTapped();
-}
-- (void)settingChanged:(UISwitch *)sw {
-    VFHUDSettingChanged(sw.tag, sw.isOn);
-}
-- (void)modeTapped:(UIButton *)btn {
-    NSInteger m = btn.tag - 301;
-    if (m < VF_MODE_GRID || m > VF_MODE_CAPSULE) return;
-    gVFSettingsShown = NO;
-    VFSwitchMode(m);
-}
-- (void)bgTapped:(UIButton *)btn {
-    VFPresentBackgroundPicker();
-}
-- (void)copyLogTapped {
-    VFCopyDiagLog();
-    if (gVFHintLabel) gVFHintLabel.text = @"日志已复制到剪贴板";
-    VFShowToast(@"日志已复制到剪贴板");
-}
-- (void)clearLogTapped {
-    VFClearDiagLog();
-    if (gVFHintLabel) gVFHintLabel.text = @"日志已清除";
-    VFShowToast(@"日志已清除");
-}
-@end
-
-// 从相册选择背景图（沿用旧版独立胶囊已经验证过的 UIImagePickerController 路径）
-@interface VFBackgroundPicker : NSObject <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
-+ (instancetype)shared;
-- (void)present;
-@end
-@implementation VFBackgroundPicker
-+ (instancetype)shared {
-    static VFBackgroundPicker *p = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ p = [[VFBackgroundPicker alloc] init]; });
-    return p;
-}
-- (void)present {
-    UIWindow *kw = nil;
-    @try { kw = [UIApplication sharedApplication].keyWindow; } @catch (__unused NSException *e) {}
-    if (!kw) kw = gVFHostView.window;
-    UIViewController *vc = kw.rootViewController;
-    if (!vc && gVFHostView) {
-        UIResponder *r = gVFHostView;
-        while (r && ![r isKindOfClass:[UIViewController class]]) r = r.nextResponder;
-        vc = (UIViewController *)r;
-    }
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    if (!vc) return;
-    UIImagePickerController *p = [[UIImagePickerController alloc] init];
-    p.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
-    p.delegate = self;
-    p.allowsEditing = NO;
-    @try { [vc presentViewController:p animated:YES completion:nil]; }
-    @catch (__unused NSException *e) {}
-}
-- (void)imagePickerController:(UIImagePickerController *)picker
- didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey,id> *)info {
-    UIImage *img = info[UIImagePickerControllerOriginalImage];
-    if ([img isKindOfClass:[UIImage class]]) {
-        NSData *d = UIImageJPEGRepresentation((UIImage *)img, 0.92);
-        [d writeToFile:@"/var/mobile/Library/Preferences/com.vflow.capsule.bg.jpg" atomically:YES];
-        gShowCustomBg = YES;
-        VFSavePrefs();
-    }
-    [picker dismissViewControllerAnimated:YES completion:^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (gVFHostView) {
-                VFClearSyncVisibility(gVFHostView, @"bg-picked");
-                VFLayoutHUD(gVFHostView);
-            }
-        });
-    }];
-}
-- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
-    [picker dismissViewControllerAnimated:YES completion:nil];
-}
-@end
-static void VFPresentBackgroundPicker(void) {
-    [[VFBackgroundPicker shared] present];
-}
-
-static NSArray<NSString *> *VFDiagLogPaths(void) {
-    return @[
-        kVFDiagLogPath,
-        @"/var/jb/var/mobile/Library/Preferences/com.vflow.tweak.log"
-    ];
-}
-
-static NSString *VFReadDiagLog(void) {
-    NSMutableArray *parts = [NSMutableArray array];
-    for (NSString *path in VFDiagLogPaths()) {
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        if (!data.length) continue;
-        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        if (text.length) [parts addObject:text];
-    }
-    return [parts componentsJoinedByString:@"\n"];
-}
-
-static void VFCopyDiagLog(void) {
-    NSString *text = VFReadDiagLog();
-    if (!text.length) text = @"(VFlow 日志为空)";
-    [UIPasteboard generalPasteboard].string = text;
-}
-
-static void VFClearDiagLog(void) {
-    for (NSString *path in VFDiagLogPaths()) {
-        [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    }
-}
-
-static void VFShowToast(NSString *text) {
-    UIView *host = gVFSettingsView ?: gVFHostView;
-    if (!host || !text.length) return;
-    if (!gVFToastLabel) {
-        UILabel *t = [[UILabel alloc] initWithFrame:CGRectZero];
-        t.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.72];
-        t.textColor = [UIColor whiteColor];
-        t.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
-        t.textAlignment = NSTextAlignmentCenter;
-        t.layer.cornerRadius = 12.0;
-        t.layer.masksToBounds = YES;
-        t.userInteractionEnabled = NO;
-        [host addSubview:t];
-        gVFToastLabel = t;
-    }
-    UILabel *toast = gVFToastLabel;
-    if (toast.superview != host) [host addSubview:toast];
-    toast.text = text;
-    CGSize size = [text sizeWithAttributes:@{ NSFontAttributeName: toast.font }];
-    CGFloat w = MIN(MAX(ceil(size.width) + 32.0, 120.0), host.bounds.size.width - 32.0);
-    CGFloat h = 32.0;
-    toast.frame = CGRectMake((host.bounds.size.width - w) * 0.5, host.bounds.size.height - 48.0, w, h);
-    toast.alpha = 1.0;
-    [host bringSubviewToFront:toast];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (toast == gVFToastLabel) toast.alpha = 0.0;
-    });
-}
-
-// 时间轴中线：纯视觉层，不参与触摸；上下渐隐的白色细线，带很淡的发光。
-@interface VFTimelineAxisView : UIView
-@end
-@implementation VFTimelineAxisView
-+ (Class)layerClass { return [CAGradientLayer class]; }
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.userInteractionEnabled = NO;
-        self.backgroundColor = [UIColor clearColor];
-        CAGradientLayer *g = (CAGradientLayer *)self.layer;
-        g.colors = @[
-            (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
-            (id)[UIColor colorWithWhite:1.0 alpha:0.28].CGColor,
-            (id)[UIColor colorWithWhite:1.0 alpha:0.46].CGColor,
-            (id)[UIColor colorWithWhite:1.0 alpha:0.28].CGColor,
-            (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
-        ];
-        g.locations = @[@0.0, @0.14, @0.5, @0.86, @1.0];
-        g.startPoint = CGPointMake(0.5, 0.0);
-        g.endPoint = CGPointMake(0.5, 1.0);
-        self.layer.shadowColor = [UIColor whiteColor].CGColor;
-        self.layer.shadowOpacity = 0.28;
-        self.layer.shadowRadius = 4.0;
-        self.layer.shadowOffset = CGSizeZero;
-        self.layer.masksToBounds = NO;
-    }
-    return self;
-}
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    self.layer.shadowPath = [UIBezierPath bezierPathWithRect:self.bounds].CGPath;
-}
-@end
-
-// vgrid20: borrow QuickAppsKill's host = SBAppSwitcherScrollView.superview, so the ✕
-// lives inside the switcher's own view tree and leaves with it (no watchdog needed).
-static UIView *VFClearAnchorView(UIView *root) {
-    UIView *cap = gVFClearAnchorWeak;
-    if (cap) return cap;
-    if (!root) return nil;
-    UIView *found = nil;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
-    NSUInteger guard = 0;
-    while (stack.count && guard++ < 1200) {
-        UIView *v = stack.lastObject;
-        [stack removeLastObject];
-        if ([NSStringFromClass([v class]) isEqualToString:@"SBAppSwitcherScrollView"]) {
-            found = v;
-            break;
-        }
-        for (UIView *sub in v.subviews) [stack addObject:sub];
-    }
-    if (found && found.superview) return found.superview;
-    return root;
-}
-
-// vgrid20: clear all running apps through SpringBoard's own bulk API
-// `_deleteAppLayoutsMatchingBundleIdentifier:` (same API QuickAppsKill uses), then
-// dismiss the switcher like before. Falls back to per-item deletion if missing.
-static void VFClearAllApps(void) {
-    if (gClearing) return;
-    id coord = VFCoordinator();
-    if (!coord) return;
-    gClearing = YES;
-    if (gVFMode == VF_MODE_CAPSULE) {
-        // Keep capsule chrome visible while the bulk deleter removes cards one by one;
-        // the switcher's dismiss hook hides it cleanly when leaving.
-    } else {
-        gVFClearDismissed = YES;
-        VFHideHUD();
-    }
-    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
-    NSArray *layouts = nil;
-    if ([coord respondsToSelector:rsel]) {
-        id obj = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
-        if ([obj isKindOfClass:[NSArray class]]) layouts = (NSArray *)obj;
-    }
-    // collect unique bundle identifiers, keeping layout order
-    NSMutableArray *bundleIDs = [NSMutableArray array];
-    NSMutableArray *items = [NSMutableArray array];
-    for (id layout in layouts) {
-        SEL isel = NSSelectorFromString(@"allItems");
-        if (![layout respondsToSelector:isel]) continue;
-        id allObj = ((id (*)(id, SEL))objc_msgSend)(layout, isel);
-        if (![allObj isKindOfClass:[NSArray class]]) continue;
-        NSArray *arr = (NSArray *)allObj;
-        for (id it in arr) {
-            if (it && ![items containsObject:it]) [items addObject:it];
-        }
-        id first = arr.firstObject;
-        NSString *bid = nil;
-        if (first) {
-            SEL bsel = NSSelectorFromString(@"bundleIdentifier");
-            if ([first respondsToSelector:bsel]) bid = ((id (*)(id, SEL))objc_msgSend)(first, bsel);
-            else bid = VFLayoutBundleID(first);
-        }
-        if ([bid isKindOfClass:[NSString class]] && bid.length > 0 && ![bundleIDs containsObject:bid])
-            [bundleIDs addObject:bid];
-    }
-    SEL bulkSel = NSSelectorFromString(@"_deleteAppLayoutsMatchingBundleIdentifier:");
-    id killer = nil;
-    if ([coord respondsToSelector:bulkSel]) {
-        killer = coord;
-    } else {
-        Class vcCls = NSClassFromString(@"SBMainSwitcherViewController");
-        id vc = nil;
-        if (vcCls && [vcCls respondsToSelector:@selector(sharedInstance)])
-            vc = ((id (*)(id, SEL))objc_msgSend)(vcCls, @selector(sharedInstance));
-        if (vc && [vc respondsToSelector:bulkSel]) killer = vc;
-    }
-    if (killer && bundleIDs.count > 0) {
-        // vgrid21: stagger one app every 0.05s (keeps the old nice sequential clear
-        // animation) then dismiss the switcher with its native animated exit.
-        gVFClearPendingKiller = killer;
-        gVFClearBulkSelector = bulkSel;
-        gVFClearPendingBundleIDs = bundleIDs;
-        gVFClearPendingBundleIndex = 0;
-        gVFClearPendingCoord = coord;
-        VFClearBulkNext();
-        return;
-    }
-    // fallback: legacy per-item delete with small delay
-    gVFClearPendingCoord = coord;
-    gVFClearPendingItems = items;
-    gVFClearPendingIndex = 0;
-    VFClearKillNext();
-}
-
-static void VFClearBulkNext(void) {
-    id coord = gVFClearPendingCoord;
-    if (!coord) { gClearing = NO; return; }
-    id killer = gVFClearPendingKiller;
-    if (!killer || !gVFClearBulkSelector ||
-        !gVFClearPendingBundleIDs || gVFClearPendingBundleIndex >= (NSInteger)gVFClearPendingBundleIDs.count) {
-        gVFClearPendingBundleIDs = nil;
-        gVFClearPendingBundleIndex = 0;
-        gVFClearPendingKiller = nil;
-        gVFClearPendingCoord = nil;
-        SEL ds = NSSelectorFromString(@"dismissMainSwitcherNoninteractivelyAnimated:");
-        if ([coord respondsToSelector:ds]) {
-            @try { ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, ds, YES); } @catch (__unused NSException *e) {}
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            gClearing = NO;
-        });
-        return;
-    }
-    id bid = gVFClearPendingBundleIDs[(NSUInteger)gVFClearPendingBundleIndex];
-    gVFClearPendingBundleIndex += 1;
-    @try { ((void (*)(id, SEL, id))objc_msgSend)(killer, gVFClearBulkSelector, bid); } @catch (__unused NSException *e) {}
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        VFClearBulkNext();
-    });
-}
-
-static void VFClearKillNext(void) {
-    id coord = gVFClearPendingCoord;
-    if (!coord) { gClearing = NO; return; }
-    if (!gVFClearPendingItems || gVFClearPendingIndex >= (NSInteger)gVFClearPendingItems.count) {
-        gVFClearPendingItems = nil;
-        gVFClearPendingIndex = 0;
-        gVFClearPendingCoord = nil;
-        SEL ds = NSSelectorFromString(@"dismissMainSwitcherNoninteractivelyAnimated:");
-        if ([coord respondsToSelector:ds]) {
-            @try { ((void (*)(id, SEL, BOOL))objc_msgSend)(coord, ds, YES); } @catch (__unused NSException *e) {}
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            gClearing = NO;
-        });
-        return;
-    }
-    id item = gVFClearPendingItems[(NSUInteger)gVFClearPendingIndex];
-    gVFClearPendingIndex += 1;
-    SEL delSel = NSSelectorFromString(@"deleteAppLayoutForDisplayItem:");
-    if ([coord respondsToSelector:delSel]) {
-        @try { ((void (*)(id, SEL, id))objc_msgSend)(coord, delSel, item); } @catch (__unused NSException *e) {}
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        VFClearKillNext();
-    });
-}
+#include "VFHUDClear.inc"
 
 static UIButton *VFEnsureClearButton(UIView *root) {
     UIView *host = VFClearAnchorView(root);
@@ -372,9 +15,10 @@ static UIButton *VFEnsureClearButton(UIView *root) {
     }
     if (gVFClearButton) { [gVFClearButton removeFromSuperview]; gVFClearButton = nil; }
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.94];
+    // 6.3.29: 默认与内存胶囊一致（深底白图标），随后由自适应主题按背景明暗切换。
+    btn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
     btn.layer.cornerRadius = 20.0;
-    btn.layer.borderColor = [UIColor colorWithWhite:0.0 alpha:0.20].CGColor;
+    btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
     btn.layer.borderWidth = 1.0;
     btn.layer.shadowColor = [UIColor blackColor].CGColor;
     btn.layer.shadowOpacity = 0.34;
@@ -385,10 +29,10 @@ static UIButton *VFEnsureClearButton(UIView *root) {
                                                                                                        weight:UIImageSymbolWeightSemibold]];
     if (xmark) {
         [btn setImage:xmark forState:UIControlStateNormal];
-        btn.tintColor = [UIColor colorWithWhite:0.12 alpha:1.0];
+        btn.tintColor = [UIColor colorWithWhite:1.0 alpha:0.96];
     } else {
         [btn setTitle:@"✕" forState:UIControlStateNormal];
-        [btn setTitleColor:[UIColor colorWithWhite:0.12 alpha:1.0] forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.96] forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
     }
     btn.accessibilityLabel = @"清后台";
@@ -422,7 +66,7 @@ static UIView *VFEnsureHUDViews(UIView *root) {
         }
         for (UIView *v in oldViews) [v removeFromSuperview];
         gVFMemoryLabel = nil; gVFGearButton = nil; gVFSettingsView = nil; gVFTimelineAxis = nil; gVFTimelineAxisSegments = nil; gVFTimelineLabels = nil;
-        gVFMemorySwitch = nil; gVFClearSwitch = nil; gVFCustomBgSwitch = nil; gVFLogSwitch = nil; gVFHintLabel = nil;
+        gVFMemorySwitch = nil; gVFClearSwitch = nil; gVFCustomBgSwitch = nil; gVFVibrationSwitch = nil; gVFLogSwitch = nil; gVFHintLabel = nil;
         gVFSettingsShown = NO;
 
         NSMutableArray *segs = [NSMutableArray array];
@@ -494,10 +138,15 @@ static UIView *VFEnsureHUDViews(UIView *root) {
         objc_setAssociatedObject(gear, "VFlowHUD", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         gVFGearButton = gear;
 
-        UIView *sv = [[UIView alloc] initWithFrame:CGRectZero];
+        // 6.3.12: 设置面板改为可滚动容器，横屏矮屏时不会被裁掉底部按钮。
+        UIScrollView *sv = [[UIScrollView alloc] initWithFrame:CGRectZero];
         sv.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
         sv.layer.cornerRadius = 14.0;
         sv.layer.masksToBounds = YES;
+        sv.showsVerticalScrollIndicator = YES;
+        sv.alwaysBounceVertical = NO;
+        sv.delaysContentTouches = NO;
+        sv.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         sv.hidden = YES;
         objc_setAssociatedObject(sv, "VFlowHUD", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         gVFSettingsView = sv;
@@ -518,6 +167,7 @@ static UIView *VFEnsureHUDViews(UIView *root) {
             if (i == 0) gVFMemorySwitch = sw;
             else gVFClearSwitch = sw;
         }
+        VFEnsureVibrationRow(sv, target);
         // 使用自定义背景（三种样式共用）
         UILabel *bgLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         bgLabel.text = @"使用自定义背景（所有样式）";
@@ -573,7 +223,7 @@ static UIView *VFEnsureHUDViews(UIView *root) {
         modeTitle.textAlignment = NSTextAlignmentLeft;
         modeTitle.tag = 250;
         [sv addSubview:modeTitle];
-        NSArray *modeTitles = @[@"双排 5.0", @"时间线", @"胶囊"];
+        NSArray *modeTitles = @[@"双排", @"时间线", @"胶囊"];
         for (int i = 0; i < 3; i++) {
             UIButton *mb = [UIButton buttonWithType:UIButtonTypeCustom];
             [mb setTitle:modeTitles[i] forState:UIControlStateNormal];
@@ -584,6 +234,29 @@ static UIView *VFEnsureHUDViews(UIView *root) {
             mb.backgroundColor = (i == 2) ? [UIColor systemGreenColor] : [UIColor colorWithWhite:1.0 alpha:0.14];
             [mb addTarget:target action:@selector(modeTapped:) forControlEvents:UIControlEventTouchUpInside];
             [sv addSubview:mb];
+        }
+
+        // 6.3.11: 胶囊图标栏位置选择（仅胶囊模式显示）：下边 / 右边 / 左边
+        UILabel *dockTitle = [[UILabel alloc] initWithFrame:CGRectZero];
+        dockTitle.text = @"胶囊图标栏位置（仅胶囊模式）";
+        dockTitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+        dockTitle.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+        dockTitle.textAlignment = NSTextAlignmentLeft;
+        dockTitle.tag = 251;
+        [sv addSubview:dockTitle];
+        NSArray *dockTitles = @[@"下边（原胶囊）", @"右边", @"左边"];
+        for (int i = 0; i < 3; i++) {
+            UIButton *db = [UIButton buttonWithType:UIButtonTypeCustom];
+            [db setTitle:dockTitles[i] forState:UIControlStateNormal];
+            [db setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            db.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+            db.titleLabel.adjustsFontSizeToFitWidth = YES;
+            db.titleLabel.minimumScaleFactor = 0.72;
+            db.layer.cornerRadius = 8.0;
+            db.tag = 320 + i;
+            db.backgroundColor = (i == 0) ? [UIColor systemGreenColor] : [UIColor colorWithWhite:1.0 alpha:0.14];
+            [db addTarget:target action:@selector(dockTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [sv addSubview:db];
         }
 
         UIButton *bgBtn = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -851,19 +524,14 @@ static void VFLayoutTimelineLabels(UIView *root) {
 
 static void VFLayoutHUD(UIView *host) {
     if (!host || !host.window) return;
+    VFHapticAttachTopObserver(host);
     UIView *sv = VFClearAnchorView(host);
     if (!sv) return;
     CGFloat W = host.bounds.size.width;
     CGFloat H = host.bounds.size.height;
     if (W < 1.0 || H < 1.0) return;
 
-    CGFloat safeTop = gVFSafeTopInset;
-    if (safeTop < 1.0) {
-        if (@available(iOS 11.0, *)) {
-            safeTop = host.safeAreaInsets.top;
-            if (safeTop < 1.0 && host.window) safeTop = host.window.safeAreaInsets.top;
-        }
-    }
+    CGFloat safeTop = VFResolvedSafeTopInset(host);
     CGFloat topY = (safeTop > 20.5) ? (safeTop + 6.0) : 22.0;
 
     #define VF_SET_ROOT_FRAME(v, rect) do { \
@@ -873,8 +541,8 @@ static void VFLayoutHUD(UIView *host) {
     } while (0)
 
     if (gVFGearButton) {
-        CGFloat gearS = 32.0;
-        VF_SET_ROOT_FRAME(gVFGearButton, CGRectMake(W - 10.0 - gearS, topY, gearS, gearS));
+        CGFloat gearS = kVFHUDGearSize;
+        VF_SET_ROOT_FRAME(gVFGearButton, CGRectMake(W - kVFHUDGearRightInset - gearS, topY, gearS, gearS));
     }
     if (gVFMemoryLabel) {
         CGFloat labelW = 170.0, labelH = 26.0;
@@ -892,7 +560,9 @@ static void VFLayoutHUD(UIView *host) {
     if (gVFSettingsView) {
         BOOL cap = (gVFMode == VF_MODE_CAPSULE);
         CGFloat swW = MIN(320.0, W - 24.0);
-        CGFloat swH = cap ? 310.0 : 356.0;
+        CGFloat panelNeedH = cap ? 448.0 : 424.0;
+        CGFloat panelAvailH = H - (topY + 34.0) - 10.0;
+        CGFloat swH = MIN(panelNeedH, MAX(120.0, panelAvailH));
         VF_SET_ROOT_FRAME(gVFSettingsView, CGRectMake((W - swW) * 0.5, topY + 34.0, swW, swH));
         UILabel *memLabel = (UILabel *)[gVFSettingsView viewWithTag:201];
         if ([memLabel isKindOfClass:[UILabel class]]) {
@@ -908,7 +578,9 @@ static void VFLayoutHUD(UIView *host) {
             l.frame = CGRectMake(16.0, rowY, swW - 16.0 - 60.0 - 12.0, 31.0);
             sw.frame = CGRectMake(swW - 16.0 - 51.0, rowY, 51.0, 31.0);
         }
-        CGFloat bgRowY = cap ? 54.0 : 100.0;
+        CGFloat vibRowY = cap ? 54.0 : 96.0;
+        VFLayoutVibrationRow(gVFSettingsView, swW, vibRowY);
+        CGFloat bgRowY = vibRowY + 42.0;
         UIView *bgl = [gVFSettingsView viewWithTag:203];
         UIView *bgsw = [gVFSettingsView viewWithTag:103];
         if (bgl) {
@@ -919,7 +591,7 @@ static void VFLayoutHUD(UIView *host) {
             bgsw.hidden = NO;
             bgsw.frame = CGRectMake(swW - 16.0 - 51.0, bgRowY, 51.0, 31.0);
         }
-        CGFloat logRowY = cap ? 96.0 : 142.0;
+        CGFloat logRowY = bgRowY + 42.0;
         UIView *logLabel = [gVFSettingsView viewWithTag:204];
         if (logLabel) logLabel.frame = CGRectMake(16.0, logRowY, swW - 16.0 - 60.0 - 12.0, 31.0);
         if (gVFLogSwitch) gVFLogSwitch.frame = CGRectMake(swW - 16.0 - 51.0, logRowY, 51.0, 31.0);
@@ -930,7 +602,7 @@ static void VFLayoutHUD(UIView *host) {
         if (clearLogBtn) clearLogBtn.frame = CGRectMake(16.0 + logBtnW + 8.0, logRowY + 38.0, logBtnW, 30.0);
 
         UIView *mt = [gVFSettingsView viewWithTag:250];
-        CGFloat mtY = cap ? 174.0 : 224.0;
+        CGFloat mtY = logRowY + 78.0;
         if (mt) mt.frame = CGRectMake(16.0, mtY, swW - 32.0, 18.0);
         CGFloat btnGap = 8.0;
         CGFloat btnW = (swW - 32.0 - btnGap * 2.0) / 3.0;
@@ -940,11 +612,32 @@ static void VFLayoutHUD(UIView *host) {
             if (!mb) continue;
             mb.frame = CGRectMake(16.0 + (CGFloat)i * (btnW + btnGap), btnY, btnW, 34.0);
         }
+        UIView *dt = [gVFSettingsView viewWithTag:251];
+        CGFloat dockTitleY = btnY + 42.0;
+        if (dt) {
+            dt.hidden = !cap;
+            dt.frame = CGRectMake(16.0, dockTitleY, swW - 32.0, 18.0);
+        }
+        CGFloat dockBtnY = dockTitleY + 24.0;
+        for (int i = 0; i < 3; i++) {
+            UIView *db = [gVFSettingsView viewWithTag:320 + i];
+            if (!db) continue;
+            db.hidden = !cap;
+            db.frame = CGRectMake(16.0 + (CGFloat)i * (btnW + btnGap), dockBtnY, btnW, 32.0);
+        }
         UIView *bgb = [gVFSettingsView viewWithTag:104];
-        CGFloat bgbY = btnY + 42.0;
+        CGFloat bgbY = cap ? (dockBtnY + 42.0) : (btnY + 42.0);
         if (bgb) bgb.frame = CGRectMake(16.0, bgbY, swW - 32.0, 34.0);
         if (gVFHintLabel) gVFHintLabel.frame = CGRectMake(8.0, bgbY + 44.0, swW - 16.0, 24.0);
+        if ([gVFSettingsView isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *ssv = (UIScrollView *)gVFSettingsView;
+            ssv.contentSize = CGSizeMake(swW, panelNeedH);
+            CGFloat maxOff = MAX(0.0, panelNeedH - swH);
+            if (ssv.contentOffset.y > maxOff) ssv.contentOffset = CGPointMake(0.0, maxOff);
+            if (ssv.contentOffset.y < 0.0) ssv.contentOffset = CGPointZero;
+        }
         VFRefreshModeButtons();
+        VFRefreshDockButtons();
     }
     #undef VF_SET_ROOT_FRAME
 
@@ -952,25 +645,30 @@ static void VFLayoutHUD(UIView *host) {
     if (gVFGearButton && !gVFGearButton.hidden) [sv bringSubviewToFront:gVFGearButton];
     if (gVFClearButton && !gVFClearButton.hidden) [sv bringSubviewToFront:gVFClearButton];
     if (gVFSettingsView && !gVFSettingsView.hidden) [sv bringSubviewToFront:gVFSettingsView];
+    VFAdaptiveThemeUpdate(host, NO);
 }
 
 static void VFRefreshMemoryLabel(void) {
     if (!gVFMemoryLabel || gVFMemoryLabel.hidden) return;
     NSString *text = VFMemoryString();
-    if (![gVFMemoryLabel.text isEqualToString:text]) gVFMemoryLabel.text = text;
+    if (![gVFMemoryLabel.text isEqualToString:text]) {
+        VFAnimateMemoryTextChange(gVFMemoryLabel, ^{ gVFMemoryLabel.text = text; });
+    }
 }
 
 static void VFHUDSettingsTapped(void) {
     if (!gVFGearButton || gVFGearButton.hidden) return;
+    BOOL wasShown = gVFSettingsShown;
     gVFSettingsShown = !gVFSettingsShown;
     if (gVFMemorySwitch) gVFMemorySwitch.on = (gVFMode == VF_MODE_CAPSULE) ? gShowCapsuleMemory : gShowMemory;
     if (gVFClearSwitch) gVFClearSwitch.on = gShowClear;
     if (gVFCustomBgSwitch) gVFCustomBgSwitch.on = gShowCustomBg;
     if (gVFLogSwitch) gVFLogSwitch.on = gEnableLog;
+    if (gVFVibrationSwitch) gVFVibrationSwitch.on = gVFVibrationEnabled;
     VFClearSyncVisibility(gVFHostView, @"gear");
     VFLayoutHUD(gVFHostView);
-    VFDiagLog(@"settings-open mode=%ld shown=%d", (long)gVFMode, gVFSettingsShown ? 1 : 0);
-    VFDiagScheduleDump(@"settings-open", 0.05, YES);
+    VFHUDSettingsPanelTransition(gVFSettingsShown, wasShown);
+    VFDiagLogf(@"settings-open mode=%ld shown=%d", (long)gVFMode, gVFSettingsShown ? 1 : 0);
 }
 
 static void VFHUDSettingChanged(NSInteger tag, BOOL isOn) {
@@ -980,7 +678,8 @@ static void VFHUDSettingChanged(NSInteger tag, BOOL isOn) {
     }
     else if (tag == 102) gShowClear = isOn;
     else if (tag == 103) gShowCustomBg = isOn;
-    else if (tag == 105) gEnableLog = isOn;
+    else if (tag == 105) { gEnableLog = isOn; if (!gEnableLog) VFDiagCloseFileHandles(); }
+    else if (tag == 108) { gVFVibrationEnabled = isOn; VFDiagLogf(@"VIBRATE enabled=%d", isOn ? 1 : 0); }
     VFSavePrefs();
     VFClearSyncVisibility(gVFHostView, @"setting");
     VFLayoutHUD(gVFHostView);
@@ -993,6 +692,16 @@ static void VFRefreshModeButtons(void) {
         if (![mb isKindOfClass:[UIButton class]]) continue;
         BOOL active = (gVFMode == i);
         mb.backgroundColor = active ? [UIColor systemGreenColor] : [UIColor colorWithWhite:1.0 alpha:0.14];
+    }
+}
+
+static void VFRefreshDockButtons(void) {
+    if (!gVFSettingsView) return;
+    for (int i = 0; i < 3; i++) {
+        UIButton *db = (UIButton *)[gVFSettingsView viewWithTag:320 + i];
+        if (![db isKindOfClass:[UIButton class]]) continue;
+        BOOL active = (gVFCapsuleDock == i);
+        db.backgroundColor = active ? [UIColor systemGreenColor] : [UIColor colorWithWhite:1.0 alpha:0.14];
     }
 }
 
@@ -1011,7 +720,7 @@ static void VFSwitchMode(NSInteger mode) {
     VFSavePrefs();
     UIView *host = gVFHostView;
     if (!host) return;
-    gVFClearDismissed = NO;
+    VFVisDispatch(VFEvtModeSwitch, 0, @"mode");
     [host setNeedsLayout];
     [host layoutIfNeeded];
     NSArray *scrolls = VFFindOuterScrolls(host);
@@ -1033,7 +742,7 @@ static void VFSwitchMode(NSInteger mode) {
 }
 
 static void VFHideHUD(void) {
-    gVFHUDRevealed = NO;
+    VFStateSetHUDRevealed(&gVFVisState, 0);
     [gVFSnapshotTimeCache removeAllObjects];
     if (gVFTimelineAxis) gVFTimelineAxis.hidden = YES;
     for (UIView *seg in gVFTimelineAxisSegments) seg.hidden = YES;
@@ -1049,14 +758,19 @@ static void VFHideHUD(void) {
 
 // explicit "we are leaving the switcher" hide (cheap, no polling).
 static void VFClearHideForLeave(void) {
+    VFDragScrimReset();
+    // 6.4.0: 一次退出会被多个 SpringBoard hook 连续调用；状态机已处于离场锁定且未展示时直接返回。
+    if (gVFClearDismissed && !gVFClearPresented) return;
+    gVFLastLeaveAt = CFAbsoluteTimeGetCurrent();
     VFDiagDumpHUDState(@"leave-before");
-    gVFClearDismissed = YES;
-    gVFClearPresented = NO;
-    VFHideHUD();
+    VFVisDispatch(VFEvtDismiss, 0, @"leave");
     VFDiagDumpHUDState(@"leave-after");
-    for (NSNumber *delay in @[@0.25, @0.60, @1.00]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            VFDiagDumpHUDState([NSString stringWithFormat:@"leave-late-%.2f", delay.doubleValue]);
+    VFThemeInvalidateForNewSession();
+    // 退出后只保留 0.25s 一次复核；日志关闭时不排队不执行。
+    if (VFDiagActive()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!gVFClearDismissed || gVFClearPresented) return;
+            VFDiagDumpHUDState(@"leave-late-0.25");
         });
     }
 }
@@ -1083,8 +797,10 @@ static BOOL VFCardsVisibleForHUD(UIView *host) {
         if (VFIsCardContainerClass(cn) && v.window && !v.hidden && v.alpha > 0.12) {
             CGRect r = [v convertRect:v.bounds toView:host];
             CGRect vis = CGRectIntersection(r, host.bounds);
-            if (vis.size.width > host.bounds.size.width * 0.18 &&
-                vis.size.height > host.bounds.size.height * 0.18) return YES;
+            // 6.3.42: 侧栏胶囊卡片较小且靠边，降低就绪阈值，让控件/HUD 与卡片同步出现，不等到卡片长到 18% 屏高以后。
+            CGFloat need = VFCapsuleSideMode() ? 0.08 : 0.18;
+            if (vis.size.width > host.bounds.size.width * need &&
+                vis.size.height > host.bounds.size.height * need) return YES;
         }
         for (UIView *sub in v.subviews) [stack addObject:sub];
     }
@@ -1127,13 +843,25 @@ static NSInteger VFIndexForMostRecentLayout(void) {
 static void VFClearSyncVisibility(UIView *root, NSString *why) {
     UIView *hv = root ?: gVFHostView;
     if (!hv) return;
+    if (gVFHostView && hv != gVFHostView) return;
+    if (VFClearLeaveSuppressed()) { VFHideHUD(); return; }
     BOOL onScreen = VFClearSwitcherOnScreen(hv);
+    VFCustomBackgroundSync(hv);
     BOOL cardsReady = gVFHUDRevealed || VFCardsVisibleForHUD(hv);
-    BOOL allowClearing = (gVFMode == VF_MODE_CAPSULE && gClearing && !gVFClearDismissed);
-    BOOL baseWant = (gEnabled && gVFNativeGrid && gVFVerticalGrid && !gVFExiting &&
+    // 6.3.46: 胶囊控件的布局/揭示不再等卡片达到 8% 阈值。双击 Home 呼出时卡片会先放大，
+    // 旧逻辑要等约 0.3s 才放行胶囊控件，造成“卡片先出现、图标栏/✕/内存慢半拍”。胶囊只在 host 已上屏且
+    // 已确认为 presented 时立即同步，实际揭示门控与退避重试由 VFCapsuleRevealChrome 内部负责。
+    BOOL capsuleMode = (gVFMode == VF_MODE_CAPSULE);
+    BOOL allowClearing = (capsuleMode && gClearing && !gVFClearDismissed);
+    BOOL baseWant = (gEnabled && !gVFExiting &&
                      (allowClearing || !gClearing) &&
-                     !gVFClearDismissed && gVFClearPresented && onScreen && cardsReady);
+                     !gVFClearDismissed && gVFClearPresented && onScreen &&
+                     (capsuleMode || cardsReady));
     if (!baseWant) {
+        // 6.4.2: 呼出过渡窗口内的瞬态 onScreen/cardsReady NO 不取消揭示动画，
+        // 避免上滑呼出时控件先显后隐再显的闪烁；真正退场会由 Dismiss 事件同步隐藏。
+        if (gEnabled && gVFVisState.phase == VFPhaseOpening &&
+            !gVFExiting && !gVFClearDismissed) return;
         VFHideHUD();
         return;
     }
@@ -1146,8 +874,7 @@ static void VFClearSyncVisibility(UIView *root, NSString *why) {
     }
 
     BOOL firstReveal = !gVFHUDRevealed;
-    gVFClearDismissed = NO;
-    gVFHUDRevealed = YES;
+    VFStateSetHUDRevealed(&gVFVisState, 1);
     if (firstReveal) {
         gVFSelectedIndex = VFIndexForMostRecentLayout();
         NSArray *recent = VFRecentLayoutsArray();
@@ -1167,9 +894,11 @@ static void VFClearSyncVisibility(UIView *root, NSString *why) {
             VFEnsureHUDViews(hv);
             if (gVFMemoryLabel) gVFMemoryLabel.hidden = YES;
             if (gVFClearButton) { gVFClearButton.hidden = YES; gVFClearButton.enabled = NO; }
+            // 6.4.5: 共享齿轮也跟随卡片/控件揭示状态，不能在空卡片过渡里提前出现在桌面。
+            BOOL showGear = (gVFCapsuleChromeShown || VFCardsVisibleForHUD(hv) || (gClearing && !gVFClearDismissed));
             if (gVFGearButton) {
-                gVFGearButton.hidden = NO;
-                [anchor bringSubviewToFront:gVFGearButton];
+                gVFGearButton.hidden = !showGear;
+                if (showGear) [anchor bringSubviewToFront:gVFGearButton];
             }
             if (gVFSettingsView) {
                 gVFSettingsView.hidden = !gVFSettingsShown;

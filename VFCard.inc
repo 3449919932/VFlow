@@ -32,12 +32,44 @@ static UIView *VFHostForGestureView(UIView *v) {
     return v.window ?: v;
 }
 
-// Offset of the outer grid scroll view: prefer the authoritative offset captured in the
-// modifier's layout pass, fall back to the scroll view with the tallest content.
+// Live outer grid scroll offset. 6.3.7: 6.3.6 的命中判定优先用了 modifier 布局时缓存
+// 的 gVFLastGridOffsetY；滚动停下来后这个缓存可能停留在中途位置，导致滑下去以后
+// 仍按旧坐标命中卡片、点到空白也打开卡片。这里始终优先读取实际外层滚动视图的
+// contentOffset；只有找不到滚动视图时才回退到缓存。
+static UIScrollView *VFLiveOuterScrollForHost(UIView *host) {
+    if (host) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+        int visited = 0;
+        UIScrollView *best = nil;
+        CGFloat bestH = -1.0;
+        while (stack.count > 0 && visited < 2500) {
+            UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+            if ([v isKindOfClass:[UIScrollView class]] && !VFViewIsInCard(v, host)) {
+                NSString *cn = NSStringFromClass([v class]);
+                if ([cn containsString:@"FluidSwitcherTouchPassThroughScrollView"] ||
+                    [cn containsString:@"AppSwitcherScrollView"]) {
+                    UIScrollView *sv = (UIScrollView *)v;
+                    CGFloat h = sv.contentSize.height + (fabs(sv.contentOffset.y) > 0.5 ? 10000.0 : 0.0);
+                    if (h > bestH) { bestH = h; best = sv; }
+                }
+            }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+        if (best) return best;
+    }
+    return VFFindOuterScroll(host);
+}
+
 static CGFloat VFOuterScrollOffsetY(UIView *host) {
+    UIScrollView *sv = VFLiveOuterScrollForHost(host);
+    if (sv) {
+        CGFloat oy = sv.contentOffset.y;
+        gVFLastGridOffsetY = oy;
+        gVFHasGridOffset = YES;
+        return oy;
+    }
     if (gVFHasGridOffset) return gVFLastGridOffsetY;
-    UIScrollView *sv = VFFindOuterScroll(host);
-    return sv ? sv.contentOffset.y : 0.0;
+    return 0.0;
 }
 
 // Maps a card container view to its grid index (nearest cell center).
@@ -58,6 +90,109 @@ static NSInteger VFCardIndexForView(UIView *card, UIView *host) {
         if (d < bestD) { bestD = d; best = (NSInteger)i; }
     }
     if (bestD > 200.0) return -1;
+    return best;
+}
+
+// 6.3.4: strict tap hit-test in host coordinates. Card containers may be larger
+// than the visible scaled card (and can overlap in landscape), so a tap must be
+// inside the rendered cell rect before it is allowed to open a card.
+static NSInteger VFCardIndexAtVisiblePoint(UIView *host, CGPoint p, CGFloat inset) {
+    if (!host) return -1;
+    NSUInteger count = VFRecentAppCount();
+    if (count == 0) count = gVFCachedCount;
+    if (count == 0) return -1;
+    CGFloat oy = VFOuterScrollOffsetY(host);
+    VFLayout L = VFLayoutMake(count, host.bounds, 26.0, gVFNativeScale);
+    NSInteger best = -1;
+    CGFloat bestD = CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < count; i++) {
+        CGRect cell = VFCellFrame(L, i, oy);
+        if (cell.origin.x < -1000.0) continue; // capsule offscreen slots
+        if (cell.size.width < 4.0 || cell.size.height < 4.0) continue;
+        CGRect hit = CGRectInset(cell, inset, inset);
+        if (hit.size.width <= 0.0 || hit.size.height <= 0.0) hit = cell;
+        if (!CGRectContainsPoint(hit, p)) continue;
+        CGFloat d = hypot(p.x - CGRectGetMidX(cell), p.y - CGRectGetMidY(cell));
+        if (d < bestD) { bestD = d; best = (NSInteger)i; }
+    }
+    return best;
+}
+
+// 6.3.8: actual visible card views are the single source of truth for tap hit-testing.
+static BOOL VFViewEffectivelyVisible(UIView *v, UIView *stop) {
+    if (!v || !v.window) return NO;
+    UIView *a = v; int hops = 0;
+    while (a && hops < 24) {
+        if (a.hidden || a.alpha <= 0.05) return NO;
+        if (a == stop) break;
+        a = a.superview; hops++;
+    }
+    return YES;
+}
+
+static id VFCardAppLayout(UIView *card) {
+    if (!card) return nil;
+    id lay = VFDiagIvarObject(card, "_appLayout");
+    if (lay) return lay;
+    @try { lay = [card valueForKey:@"appLayout"]; } @catch (__unused NSException *e) { lay = nil; }
+    return lay;
+}
+
+static NSInteger VFIndexForAppLayout(id layout) {
+    if (!layout) return -1;
+    id coord = VFCoordinator();
+    if (!coord) return -1;
+    SEL sel = NSSelectorFromString(@"recentAppLayouts");
+    if (![coord respondsToSelector:sel]) return -1;
+    id obj = ((id (*)(id, SEL))objc_msgSend)(coord, sel);
+    if (![obj isKindOfClass:[NSArray class]]) return -1;
+    NSArray *arr = (NSArray *)obj;
+    NSUInteger n = arr.count;
+    for (NSUInteger i = 0; i < n; i++) {
+        if (arr[i] == layout) return (NSInteger)i;
+    }
+    return -1;
+}
+
+// 删卡等破坏性操作优先用卡片真实 appLayout 映射到当前最近任务列表；几何估算只作兜底。
+static NSInteger VFPreferredCardIndex(UIView *card, UIView *host) {
+    if (!card) return -1;
+    id layout = VFCardAppLayout(card);
+    if (layout) {
+        NSInteger idx = VFIndexForAppLayout(layout);
+        if (idx >= 0) return idx;
+    }
+    return VFCardIndexForView(card, host);
+}
+
+static UIView *VFAncestorCardFromHit(UIView *hit, UIView *root);
+
+static UIView *VFCardContainerAtVisiblePoint(UIView *host, CGPoint p) {
+    if (!host) return nil;
+    UIView *sysHit = [host hitTest:p withEvent:nil];
+    UIView *hc = VFAncestorCardFromHit(sysHit, host);
+    if (hc && VFViewEffectivelyVisible(hc, host)) {
+        CGRect r = [hc convertRect:hc.bounds toView:host];
+        if (r.size.width > 6.0 && r.size.height > 6.0 &&
+            CGRectContainsPoint(r, p) && CGRectIntersectsRect(r, host.bounds)) return hc;
+    }
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+    int visited = 0;
+    UIView *best = nil;
+    NSInteger bestZ = -1;
+    while (stack.count > 0 && visited < 2200) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+        NSString *cn = NSStringFromClass([v class]);
+        if (VFIsCardContainerClass(cn) && VFViewEffectivelyVisible(v, host)) {
+            CGRect r = [v convertRect:v.bounds toView:host];
+            if (r.size.width > 6.0 && r.size.height > 6.0 &&
+                CGRectContainsPoint(r, p) && CGRectIntersectsRect(r, host.bounds)) {
+                NSInteger z = v.superview ? (NSInteger)[v.superview.subviews indexOfObject:v] : 0;
+                if (best == nil || z >= bestZ) { best = v; bestZ = z; }
+            }
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
     return best;
 }
 
@@ -134,6 +269,58 @@ static UIView *VFCardHeaderAtPoint(UIView *host, CGPoint p) {
     return hit;
 }
 
+// 6.3.6: 点击判定不再把整行图标+名称头部当成卡片，只认头部里的图标本体；
+// 头部其余区域视为背景空白。
+static UIView *VFCardHeaderAtPointExact(UIView *host, CGPoint p) {
+    if (!host) return nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+    int visited = 0;
+    while (stack.count > 0 && visited < 1500) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn containsString:@"ItemContainerHeaderView"] && VFViewEffectivelyVisible(v, host)) {
+            CGRect r = [v convertRect:v.bounds toView:host];
+            if (r.size.width > 8.0 && r.size.height > 4.0 &&
+                CGRectContainsPoint(r, p) && CGRectIntersectsRect(r, host.bounds)) return v;
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    return nil;
+}
+
+static UIView *VFCardHeaderIconView(UIView *hdr) {
+    if (!hdr) return nil;
+    UIView *best = nil;
+    CGFloat bestArea = 0.0;
+    CGFloat hh = hdr.bounds.size.height;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:hdr];
+    int visited = 0;
+    while (stack.count > 0 && visited < 200) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+        if (v != hdr && !v.hidden && v.alpha > 0.05 && v.window) {
+            NSString *cn = NSStringFromClass([v class]);
+            if (![cn containsString:@"Label"]) {
+                BOOL iconClass = ([v isKindOfClass:[UIImageView class]] ||
+                                  [cn containsString:@"Icon"] ||
+                                  [cn containsString:@"ImageView"]);
+                CGRect r = [v convertRect:v.bounds toView:hdr];
+                CGFloat ar = (r.size.height > 0.1) ? (r.size.width / r.size.height) : 0.0;
+                CGFloat minSide = MAX(6.0, hh * 0.35);
+                if (iconClass && r.size.width >= minSide && r.size.height >= minSide &&
+                    r.size.height <= hh * 1.15 &&
+                    r.size.width <= hdr.bounds.size.width * 0.55 &&
+                    CGRectGetMidX(r) < CGRectGetMidX(hdr.bounds) &&
+                    ar >= 0.60 && ar <= 1.70) {
+                    CGFloat area = r.size.width * r.size.height;
+                    if (area > bestArea) { bestArea = area; best = v; }
+                }
+            }
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    return best;
+}
+
 // 6.2.27: pan starting on the app icon/name header should drag the same single
 // card, not be treated as a miss. Map the header's slot back to its visible card.
 static UIView *VFCardContainerForHeader(UIView *host, UIView *hdr) {
@@ -166,26 +353,6 @@ static UIView *VFPanCardAtPoint(UIView *host, CGPoint p) {
     return nil;
 }
 
-// 6.2: guard band around cards so a slightly-off tap near a card edge does not
-// accidentally dismiss the whole switcher.
-static BOOL VFPointNearCard(UIView *host, CGPoint p, CGFloat margin) {
-    if (!host) return NO;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
-    int visited = 0;
-    while (stack.count > 0 && visited < 1500) {
-        UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
-        NSString *cn = NSStringFromClass([v class]);
-        if (VFIsCardContainerClass(cn) && !v.hidden && v.alpha > 0.05) {
-            CGRect r = [v convertRect:v.bounds toView:host];
-            if (r.size.width > 6.0 && r.size.height > 6.0 &&
-                CGRectContainsPoint(CGRectInset(r, -margin, -margin), p)) return YES;
-        }
-        for (UIView *sub in v.subviews) [stack addObject:sub];
-    }
-    return NO;
-}
-
-
 // Opens the app for the given card index through the coordinator's switcher->app
 // selector. Our coordinator hook intercepts it and runs the unified exit engine.
 static void VFOpenCardAtIndex(NSInteger idx) {
@@ -202,7 +369,8 @@ static void VFOpenCardAtIndex(NSInteger idx) {
     id layout = layouts[(NSUInteger)idx];
     SEL ds = NSSelectorFromString(@"_dismissSwitcherNoninteractivelyToAppLayout:dismissFloatingSwitcher:animated:");
     if (![coord respondsToSelector:ds]) {
-        
+        VFClearHideForLeave();
+        VFCapsuleHide();
         return;
     }
     
@@ -334,6 +502,87 @@ static id VFCardDisplayItemAtIndex(NSInteger idx) {
     return item;
 }
 
+// 6.3.26: 清空全部后台分段动画的单步辅助。找出当前可见、即将被删除的那张真实卡片，
+// 先轻微缩小淡出，再调用原 bulk 删除接口；若删除失败恢复透明度/缩放。不截图、不建浮层。
+static UIView *VFClearVisibleCardForBundle(NSString *bid) {
+    if (!bid.length || !gVFHostView) return nil;
+    id coord = VFCoordinator();
+    if (!coord) return nil;
+    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
+    if (![coord respondsToSelector:rsel]) return nil;
+    id obj = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
+    if (![obj isKindOfClass:[NSArray class]]) return nil;
+    NSArray *layouts = (NSArray *)obj;
+    NSInteger idx = -1;
+    for (NSUInteger i = 0; i < layouts.count; i++) {
+        if ([VFLayoutBundleID(layouts[i]) isEqualToString:bid]) { idx = (NSInteger)i; break; }
+    }
+    if (idx < 0) return nil;
+    NSUInteger count = VFRecentAppCount();
+    if (count == 0) return nil;
+    UIView *host = gVFHostView;
+    VFLayout L = VFLayoutMake(count, host.bounds, 26.0, gVFNativeScale);
+    if ((NSUInteger)idx >= L.count) return nil;
+    CGFloat oy = (gVFMode == VF_MODE_CAPSULE) ? 0.0 : VFOuterScrollOffsetY(host);
+    CGRect cell = VFCellFrame(L, (NSUInteger)idx, oy);
+    if (cell.origin.x < -1000.0 || cell.size.width < 4.0 || cell.size.height < 4.0) return nil;
+    CGPoint p = CGPointMake(CGRectGetMidX(cell), CGRectGetMidY(cell));
+    if (!CGRectContainsPoint(CGRectInset(host.bounds, 8.0, 8.0), p)) return nil;
+    UIView *card = VFCardContainerAtPoint(host, p);
+    if (!card || !card.window || VFPreferredCardIndex(card, host) != idx) return nil;
+    return card;
+}
+
+static BOOL VFClearTryStageCardDelete(NSString *bid, id killer, SEL bulkSel, void (^completed)(void)) {
+    if (!bid.length || !killer || !bulkSel || !gVFHostView || !gVFHostView.window ||
+        gVFExiting || UIAccessibilityIsReduceMotionEnabled()) return NO;
+    UIView *card = VFClearVisibleCardForBundle(bid);
+    if (!card) return NO;
+    UIWindow *win = card.window;
+    UIView *hdr = win ? VFFindHeaderForCard(card, win) : nil;
+    CGFloat oldCardAlpha = card.alpha;
+    CGFloat oldHdrAlpha = hdr ? hdr.alpha : 1.0;
+    CGAffineTransform oldCardT = card.transform;
+    NSUInteger total = VFRecentAppCount();
+    NSTimeInterval dur = (total > 8) ? 0.075 : 0.12;
+    VFDiagLogf(@"CLEAR-STAGE bid=%@ dur=%.2f", bid, dur);
+    __weak UIView *wc = card;
+    __weak UIView *wh = hdr;
+    __weak id wkiller = killer;
+    SEL sel = bulkSel;
+    [UIView animateWithDuration:dur delay:0.0
+                        options:(UIViewAnimationOptionCurveEaseIn |
+                                 UIViewAnimationOptionBeginFromCurrentState |
+                                 UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{
+        wc.alpha = 0.0;
+        wc.transform = CGAffineTransformMakeScale(0.94, 0.94);
+        wh.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        NSUInteger before = VFRecentAppCount();
+        id k = wkiller;
+        if (k) {
+            @try { ((void (*)(id, SEL, id))objc_msgSend)(k, sel, bid); } @catch (__unused NSException *e) {}
+        }
+        NSUInteger after = VFRecentAppCount();
+        if (after >= before) {
+            UIView *c = wc;
+            UIView *h = wh;
+            if (c && c.window) {
+                c.alpha = oldCardAlpha;
+                c.transform = oldCardT;
+            }
+            if (h && h.window) h.alpha = oldHdrAlpha;
+        }
+        if (completed) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                completed();
+            });
+        }
+    }];
+    return YES;
+}
+
 static BOOL VFKillCardItem(id item) {
     if (!item) return NO;
     id coord = VFCoordinator();
@@ -356,42 +605,8 @@ static BOOL VFKillCardItem(id item) {
     NSUInteger remain = VFRecentAppCount();
     gVFCachedCount = remain > 0 ? remain : 1;
     if (did) {
-        VFDiagScheduleDump(@"delete:0.15", 0.15, NO);
-        VFDiagScheduleDump(@"delete:0.45", 0.45, YES);
+        // 6.3.12: 只有删除事务确实成功才启动胶囊收敛重排；失败时不触发 5 轮延时布局。
+        VFCapsuleAfterDelete(oldSel);
     }
-    VFCapsuleAfterDelete(oldSel);
     return did;
 }
-
-#pragma mark - Unified exit engine
-//
-//  VFlow 4.15.0 — native card->app zoom + fast transaction settle (fix quick re-open bounce-back)
-//
-//  SpringBoard's own animated switcher transitions sample the layout modifier's card
-//  frames (wrong for our 2-column grid -> stranded cards / flash), so VFlow always
-//  tears the switcher down synchronously with the NON-animated native dismiss and plays
-//  the visible transition itself on a screenshot overlay (zero residue on SpringBoard's
-//  own views -> no grey screen, no leftover, next open is pristine).
-//
-//  4.3 transitions (smooth iOS-style easing, no spring / no overshoot):
-//
-//    Card tap -> App   continuous zoom from the tapped card:
-//        the tapped card is cropped out of the snapshot and moves + scales directly
-//        to the screen centre in one ease-in-out animation. Its corner radius stays
-//        untouched; there is no independent rounded-to-square animation. The rest of
-//        the switcher fades away and the enlarged card dissolves into the live app.
-//
-//    Blank tap / Home / clear-all -> Home   smooth retreat:
-//        the whole frozen frame eases to 90% and fades in ONE animation, revealing
-//        the Home Screen behind. No spring, no rebound, no velocity kick.
-//
-//  Triggers:
-//    Main  = dismissMainSwitcherNoninteractivelyAnimated:
-//    ToApp = _dismissSwitcherNoninteractivelyToAppLayout:dismissFloatingSwitcher:animated:
-//            (our own card tap -> zoom style; any other call such as the Home button
-//             -> retreat style)
-//    All   = dismissAllSwitchersNoninteractivelyAnimated:
-//
-
-
-

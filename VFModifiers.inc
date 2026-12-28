@@ -55,7 +55,6 @@ static VFLayout VFLayoutFromModifier(SBMixedGridSwitcherModifier *m) {
 
 // vgrid1: read the live vertical scroll offset from SpringBoard's own scroll view.
 static CGFloat VFCurrentOffsetY(SBMixedGridSwitcherModifier *m) {
-    if (!gVFVerticalGrid) return 0.0;
     if ([m respondsToSelector:@selector(scrollViewContentOffset)]) {
         CGPoint p = [m scrollViewContentOffset];
         return p.y;
@@ -118,7 +117,7 @@ static NSRange VFVisibleRangeForOffset(SBMixedGridSwitcherModifier *m, CGPoint o
 static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
     if (!sv) return NO;
     if (objc_getAssociatedObject(sv, "VFlowCapsuleBarScroll")) return NO;
-    if (gVFNativeGrid && !gVFVerticalGrid) return NO;
+    if (objc_getAssociatedObject(sv, "VFlowHUD")) return NO;
     if (gVFExiting) return NO;
     if (VFViewIsInCard(sv, nil)) return NO;    // scroll views inside a card snapshot are not the grid
     Class sc = NSClassFromString(@"SBAppSwitcherScrollView");

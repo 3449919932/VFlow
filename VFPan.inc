@@ -225,7 +225,7 @@ static UIView *VFCapsuleHeaderSnapshot(UIView *header, CGRect relFrame, CGRect u
                                                      uy.x - o.x, uy.y - o.y,
                                                      o.x - unionWinRect.origin.x,
                                                      o.y - unionWinRect.origin.y);
-        VFDiagLog(@"CAP-HDR bounds=(%.1fx%.1f) win=(%.1fx%.1f) rel=(%.1fx%.1f) rot=(%.2f,%.2f)",
+        VFDiagLogf(@"CAP-HDR bounds=(%.1fx%.1f) win=(%.1fx%.1f) rel=(%.1fx%.1f) rot=(%.2f,%.2f)",
                   header.bounds.size.width, header.bounds.size.height,
                   unionWinRect.size.width, unionWinRect.size.height,
                   relFrame.size.width, relFrame.size.height,
@@ -315,6 +315,105 @@ static UIView *VFCapsuleCaptureOverlay(UIView *card, UIView **outHeader, CGRect 
     return container;
 }
 
+// 6.3.27: 拖动删卡时的背景蒙层——随拖动进度从 0 渐变到轻微压暗，放在背景之上、
+// 卡片滚动层之下，不拦截触摸；不引入模糊/截图，避免额外 GPU 与残影风险。
+static __weak UIView *gVFDragScrim = nil;
+static NSInteger gVFDragScrimGen = 0;
+
+static void VFDragScrimSetProgress(UIView *host, CGFloat progress) {
+    if (!host) host = gVFHostView;
+    if (!host || !host.window) return;
+    if (progress < 0.0) progress = 0.0;
+    if (progress > 1.0) progress = 1.0;
+    UIView *s = gVFDragScrim;
+    if (!s) {
+        s = [[UIView alloc] initWithFrame:host.bounds];
+        s.backgroundColor = [UIColor blackColor];
+        s.userInteractionEnabled = NO;
+        s.hidden = YES;
+        s.alpha = 0.0;
+        s.autoresizingMask = (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight);
+        objc_setAssociatedObject(s, "VFlowDragScrim", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        gVFDragScrim = s;
+    }
+    // 6.3.28: 每次拖动都校准层级——双排/时间线会由自定义背景同步把背景重新插到
+    // scroll 下方，之前只在首次创建时定位，导致蒙层被背景压住而完全看不见。
+    UIView *scrollAnchor = nil;
+    for (UIView *sub in host.subviews) {
+        if (sub == s || sub == gVFCapsuleBarScroll) continue;
+        NSString *cn = NSStringFromClass([sub class]);
+        if ([cn containsString:@"AppSwitcherScrollView"] ||
+            [cn containsString:@"FluidSwitcherTouchPassThroughScrollView"]) {
+            scrollAnchor = sub; break;
+        }
+    }
+    BOOL needOrder = (s.superview != host);
+    if (!needOrder && scrollAnchor) {
+        NSArray *subs = host.subviews;
+        NSUInteger si = [subs indexOfObjectIdenticalTo:s];
+        NSUInteger ai = [subs indexOfObjectIdenticalTo:scrollAnchor];
+        if (si != NSNotFound && ai != NSNotFound && si + 1 != ai) needOrder = YES;
+    } else if (!needOrder && gVFCapsuleBg && gVFCapsuleBg.superview == host) {
+        NSArray *subs = host.subviews;
+        NSUInteger si = [subs indexOfObjectIdenticalTo:s];
+        NSUInteger bi = [subs indexOfObjectIdenticalTo:gVFCapsuleBg];
+        if (si != NSNotFound && bi != NSNotFound && si < bi) needOrder = YES;
+    }
+    if (needOrder) {
+        if (scrollAnchor) {
+            [host insertSubview:s belowSubview:scrollAnchor];
+        } else if (gVFCapsuleBg && gVFCapsuleBg.superview == host) {
+            [host insertSubview:s aboveSubview:gVFCapsuleBg];
+        } else if (s.superview != host) {
+            [host insertSubview:s atIndex:0];
+        }
+    }
+    s.frame = host.bounds;
+    if (progress <= 0.001) {
+        gVFDragScrimGen++;
+        [s.layer removeAllAnimations];
+        s.alpha = 0.0;
+        s.hidden = YES;
+        return;
+    }
+    gVFDragScrimGen++;
+    [s.layer removeAllAnimations];
+    s.hidden = NO;
+    s.alpha = 0.18 * progress;
+}
+
+static void VFDragScrimFadeOut(void) {
+    UIView *s = gVFDragScrim;
+    if (!s) return;
+    gVFDragScrimGen++;
+    NSInteger gen = gVFDragScrimGen;
+    [s.layer removeAllAnimations];
+    if (s.hidden || s.alpha <= 0.001) {
+        s.alpha = 0.0;
+        s.hidden = YES;
+        return;
+    }
+    [UIView animateWithDuration:0.20 delay:0.0
+                        options:(UIViewAnimationOptionCurveEaseOut |
+                                 UIViewAnimationOptionBeginFromCurrentState |
+                                 UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{
+        s.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        if (gen != gVFDragScrimGen) return;
+        s.hidden = YES;
+    }];
+}
+
+static void VFDragScrimReset(void) {
+    UIView *s = gVFDragScrim;
+    gVFDragScrimGen++;
+    if (!s) return;
+    [s.layer removeAllAnimations];
+    s.alpha = 0.0;
+    s.hidden = YES;
+}
+
 static void VFLoadPrefs(void) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kVFPrefsPath];
     if (![d isKindOfClass:[NSDictionary class]]) d = nil;
@@ -323,7 +422,12 @@ static void VFLoadPrefs(void) {
     gShowCapsuleMemory = d[@"showCapsuleMemory"] ? [d[@"showCapsuleMemory"] boolValue] : YES;
     gShowClear = d[@"showClear"] ? [d[@"showClear"] boolValue] : YES;
     gShowCustomBg = d[@"customBg"] ? [d[@"customBg"] boolValue] : YES;
-    gEnableLog = d[@"enableLog"] ? [d[@"enableLog"] boolValue] : YES;
+    gEnableLog = d[@"enableLog"] ? [d[@"enableLog"] boolValue] : NO;
+    gVFVibrationEnabled = d[@"vibration"] ? [d[@"vibration"] boolValue] : YES;
+    NSInteger dock = d[@"capsuleDock"] ? [d[@"capsuleDock"] integerValue] : 0;
+    if (dock < 0 || dock > 2) dock = 0;
+    gVFCapsuleDock = dock;
+    gVFCapsuleSideRight = (gVFCapsuleDock != 2);
     NSInteger mode = VF_MODE_CAPSULE;
     if (d[@"mode"]) mode = [d[@"mode"] integerValue];
     if (mode < VF_MODE_GRID || mode > VF_MODE_CAPSULE) mode = VF_MODE_CAPSULE;
@@ -332,9 +436,9 @@ static void VFLoadPrefs(void) {
     else if (gVFMode == VF_MODE_TIMELINE) gVFNativeScale = 0.420;
     else gVFNativeScale = 0.42;
     gVFAppLastUsed = [NSMutableDictionary dictionary];
-    VFDiagLog(@"boot prefs mode=%ld showMemory=%d showCapsuleMemory=%d showClear=%d customBg=%d",
+    VFDiagLogf(@"boot prefs mode=%ld showMemory=%d showCapsuleMemory=%d showClear=%d customBg=%d capsuleDock=%ld vibration=%d",
               (long)gVFMode, gShowMemory ? 1 : 0, gShowCapsuleMemory ? 1 : 0,
-              gShowClear ? 1 : 0, gShowCustomBg ? 1 : 0);
+              gShowClear ? 1 : 0, gShowCustomBg ? 1 : 0, (long)gVFCapsuleDock, gVFVibrationEnabled ? 1 : 0);
     id savedUsed = d[@"appLastUsed"];
     if ([savedUsed isKindOfClass:[NSDictionary class]]) {
         for (id k in (NSDictionary *)savedUsed) {
@@ -344,6 +448,14 @@ static void VFLoadPrefs(void) {
             }
         }
     }
+}
+
+// 6.3.45: 偏好写盘放到串行后台队列，主线程只构造不可变字典快照。
+static dispatch_queue_t VFPrefsWriteQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("com.vflow.prefs.write", DISPATCH_QUEUE_SERIAL); });
+    return q;
 }
 
 static void VFSavePrefs(void) {
@@ -358,8 +470,12 @@ static void VFSavePrefs(void) {
                          @"showCapsuleMemory": @(gShowCapsuleMemory),
                          @"showClear": @(gShowClear),
                          @"customBg": @(gShowCustomBg), @"enableLog": @(gEnableLog),
-                         @"mode": @(gVFMode), @"appLastUsed": used ?: @{} };
-    [d writeToFile:kVFPrefsPath atomically:YES];
+                         @"vibration": @(gVFVibrationEnabled),
+                         @"mode": @(gVFMode), @"capsuleDock": @(gVFCapsuleDock),
+                         @"appLastUsed": used ?: @{} };
+    dispatch_async(VFPrefsWriteQueue(), ^{
+        @autoreleasepool { [d writeToFile:kVFPrefsPath atomically:YES]; }
+    });
 }
 
 static void VFStampAppLastUsed(NSString *bid, NSDate *when) {
@@ -378,31 +494,49 @@ static void VFStampAppLastUsed(NSString *bid, NSDate *when) {
 }
 
 static NSString *VFMemoryString(void) {
-    uint64_t total = 0;
-    size_t sz = sizeof(total);
-    if (sysctlbyname("hw.memsize", &total, &sz, NULL, 0) != 0 || total == 0) {
-        total = [NSProcessInfo processInfo].physicalMemory;
+    // 6.3.40: 总内存/主机端口/页大小只取一次，结果缓存 0.8s，避免布局期间高频 syscall 与端口引用累积。
+    static uint64_t totalMem = 0;
+    static vm_size_t pageSize = 0;
+    static double lastAt = 0.0;
+    static NSString *lastText = nil;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (lastText && now - lastAt < 0.8) return lastText;
+    if (totalMem == 0) {
+        size_t sz = sizeof(totalMem);
+        if (sysctlbyname("hw.memsize", &totalMem, &sz, NULL, 0) != 0 || totalMem == 0) {
+            totalMem = [NSProcessInfo processInfo].physicalMemory;
+        }
+    }
+    if (pageSize == 0) {
+        mach_port_t tmp = mach_host_self();
+        if (tmp != MACH_PORT_NULL) {
+            if (host_page_size(tmp, &pageSize) != KERN_SUCCESS) pageSize = 0;
+            mach_port_deallocate(mach_task_self(), tmp);
+        }
     }
     uint64_t available = 0;
-    mach_port_t host = mach_host_self();
-    vm_size_t pageSize = 0;
-    if (host_page_size(host, &pageSize) == KERN_SUCCESS) {
+    mach_port_t hostPort = mach_host_self();
+    if (hostPort != MACH_PORT_NULL && pageSize > 0) {
         vm_statistics64_data_t vmstat;
         mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-        if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vmstat, &count) == KERN_SUCCESS) {
+        if (host_statistics64(hostPort, HOST_VM_INFO64, (host_info64_t)&vmstat, &count) == KERN_SUCCESS) {
             uint64_t pages = (uint64_t)vmstat.free_count + (uint64_t)vmstat.inactive_count +
                              (uint64_t)vmstat.speculative_count + (uint64_t)vmstat.purgeable_count;
             available = pages * (uint64_t)pageSize;
         }
     }
-    return [NSString stringWithFormat:@"%.1f G 可用 | %.1f G",
-            (double)available / 1073741824.0, (double)total / 1073741824.0];
+    if (hostPort != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), hostPort);
+    lastAt = now;
+    lastText = [NSString stringWithFormat:@"%.1f G 可用 | %.1f G",
+                (double)available / 1073741824.0, (double)totalMem / 1073741824.0];
+    return lastText;
 }
 
 static id VFCoordinator(void) {
     Class cls = NSClassFromString(@"SBMainSwitcherControllerCoordinator");
-    if (!cls) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(cls, NSSelectorFromString(@"sharedInstance"));
+    SEL sel = NSSelectorFromString(@"sharedInstance");
+    if (!cls || ![cls respondsToSelector:sel]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(cls, sel);
 }
 
 // Authoritative "is the switcher actually presented to the user" signal: SpringBoard's
@@ -413,6 +547,8 @@ static BOOL VFAuthSwitcherVisible(UIView *host) {
     BOOL responded = NO;
     BOOL visible = NO;
     if (coord) {
+        // 6.4.8: 恢复兼容选择器 OR 判定。不同 iOS 过渡阶段各私有查询口径不同，
+        // 6.4.7 改成只取第一个 responder 后，慢速上滑会出现 switcher 已可见但 auth=0，导致控件组不揭示。
         NSArray *sels = @[@"isAnySwitcherVisible", @"isAppSwitcherVisible", @"isMainSwitcherVisible",
                           @"switcherIsVisible", @"isSwitcherVisible", @"switcherVisible"];
         for (NSString *sn in sels) {

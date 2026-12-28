@@ -1,9 +1,10 @@
 Package: com.vflow.tweak
 Name: VFlow 三合一后台
-Version: 6.3.3
+Version: 6.4.11
 Architecture: iphoneos-arm64e
-Description: VFlow 6.3.3：修复横屏下双排 5.0、时间线、胶囊删除单张卡片时，宿主手势与卡片手势重复收到结束回调导致同排/相邻第二张卡也被删除的问题；仅收紧手势所有权判定，布局和其他逻辑不变。提供 RootHide（arm64e）与 Rootless（arm64）两个版本。
+Description: VFlow 6.4.11：修复 6.4.9 卡片恢复在应用前台误触发导致 HUD 悬浮在应用上的问题；恢复条件增加 switcher 可见校验；软件包图标改为 Sileo 兼容的 HTTPS 图标并保留本地图标文件。
 Maintainer: 大飞鱼
 Author: 大飞鱼
 Section: Tweaks
 Depends: mobilesubstrate (>= 0.9.5000), firmware (>= 15.0), firmware (<= 17.3.1)
+Icon: https://aka.doubaocdn.com/s/vYjYEBUTXA

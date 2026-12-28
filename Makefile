@@ -19,7 +19,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME := VFlow
 VFlow_FILES := Tweak.x
 VFlow_CFLAGS := -fobjc-arc -Wall -Wno-deprecated-declarations -Wno-unused-function -Wno-unused-variable -Wno-objc-method-access -Wno-arc-performSelector-leaks
-VFlow_FRAMEWORKS := UIKit Foundation
+VFlow_FRAMEWORKS := UIKit Foundation AudioToolbox
 ifeq ($(SCHEME),rootless)
 VFlow_LDFLAGS :=
 else
