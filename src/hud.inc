@@ -1,10 +1,12 @@
+// VFlow 7.0 module: hud.inc
+
 // VFlow 5.0 module: VFHUD.inc
 // 职责：HUD 层：偏好读写、内存文字、齿轮设置面板、✕ 清后台与显隐同步
 // 注意：本文件由 Tweak.x 按依赖顺序包含，只通过共享契约与其它层交互。
 
 #pragma mark - Clear-all button / HUD controls
 
-#include "VFHUDClear.inc"
+#include "hud_clear.inc"
 
 static UIButton *VFEnsureClearButton(UIView *root) {
     UIView *host = VFClearAnchorView(root);
@@ -15,7 +17,6 @@ static UIButton *VFEnsureClearButton(UIView *root) {
     }
     if (gVFClearButton) { [gVFClearButton removeFromSuperview]; gVFClearButton = nil; }
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    // 6.3.29: 默认与内存胶囊一致（深底白图标），随后由自适应主题按背景明暗切换。
     btn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
     btn.layer.cornerRadius = 20.0;
     btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
@@ -66,7 +67,7 @@ static UIView *VFEnsureHUDViews(UIView *root) {
         }
         for (UIView *v in oldViews) [v removeFromSuperview];
         gVFMemoryLabel = nil; gVFGearButton = nil; gVFSettingsView = nil; gVFTimelineAxis = nil; gVFTimelineAxisSegments = nil; gVFTimelineLabels = nil;
-        gVFMemorySwitch = nil; gVFClearSwitch = nil; gVFCustomBgSwitch = nil; gVFVibrationSwitch = nil; gVFLogSwitch = nil; gVFHintLabel = nil;
+        gVFMemorySwitch = nil; gVFClearSwitch = nil; gVFCustomBgSwitch = nil; gVFVibrationSwitch = nil; gVFSoundSwitch = nil; gVFLogSwitch = nil; gVFHintLabel = nil;
         gVFSettingsShown = NO;
 
         NSMutableArray *segs = [NSMutableArray array];
@@ -138,7 +139,6 @@ static UIView *VFEnsureHUDViews(UIView *root) {
         objc_setAssociatedObject(gear, "VFlowHUD", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         gVFGearButton = gear;
 
-        // 6.3.12: 设置面板改为可滚动容器，横屏矮屏时不会被裁掉底部按钮。
         UIScrollView *sv = [[UIScrollView alloc] initWithFrame:CGRectZero];
         sv.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
         sv.layer.cornerRadius = 14.0;
@@ -167,7 +167,7 @@ static UIView *VFEnsureHUDViews(UIView *root) {
             if (i == 0) gVFMemorySwitch = sw;
             else gVFClearSwitch = sw;
         }
-        VFEnsureVibrationRow(sv, target);
+        VFEnsureHapticRows(sv, target);
         // 使用自定义背景（三种样式共用）
         UILabel *bgLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         bgLabel.text = @"使用自定义背景（所有样式）";
@@ -236,7 +236,6 @@ static UIView *VFEnsureHUDViews(UIView *root) {
             [sv addSubview:mb];
         }
 
-        // 6.3.11: 胶囊图标栏位置选择（仅胶囊模式显示）：下边 / 右边 / 左边
         UILabel *dockTitle = [[UILabel alloc] initWithFrame:CGRectZero];
         dockTitle.text = @"胶囊图标栏位置（仅胶囊模式）";
         dockTitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
@@ -297,7 +296,7 @@ static UIView *VFEnsureHUDViews(UIView *root) {
 static NSArray *VFRecentLayoutsArray(void) {
     id coord = VFCoordinator();
     if (!coord) return @[];
-    SEL sel = NSSelectorFromString(@"recentAppLayouts");
+    SEL sel = VFRecentAppLayoutsSelector();
     if (![coord respondsToSelector:sel]) return @[];
     id obj = ((id (*)(id, SEL))objc_msgSend)(coord, sel);
     return [obj isKindOfClass:[NSArray class]] ? (NSArray *)obj : @[];
@@ -419,7 +418,7 @@ static void VFLayoutTimelineLabels(UIView *root) {
     if (W < 1.0) return;
 
     // 离开/退场时即使还有迟到的 layout 回调，也不能把标签重新显示出来。
-    if (!gVFHUDRevealed || gVFExiting || gClearing || gVFClearDismissed) {
+    if (!gVFHUDRevealed || gClearing || gVFClearDismissed) {
         for (UIView *lv in gVFTimelineLabels) lv.hidden = YES;
         for (UIView *seg in gVFTimelineAxisSegments) seg.hidden = YES;
         return;
@@ -560,7 +559,7 @@ static void VFLayoutHUD(UIView *host) {
     if (gVFSettingsView) {
         BOOL cap = (gVFMode == VF_MODE_CAPSULE);
         CGFloat swW = MIN(320.0, W - 24.0);
-        CGFloat panelNeedH = cap ? 448.0 : 424.0;
+        CGFloat panelNeedH = cap ? 490.0 : 466.0;
         CGFloat panelAvailH = H - (topY + 34.0) - 10.0;
         CGFloat swH = MIN(panelNeedH, MAX(120.0, panelAvailH));
         VF_SET_ROOT_FRAME(gVFSettingsView, CGRectMake((W - swW) * 0.5, topY + 34.0, swW, swH));
@@ -579,8 +578,8 @@ static void VFLayoutHUD(UIView *host) {
             sw.frame = CGRectMake(swW - 16.0 - 51.0, rowY, 51.0, 31.0);
         }
         CGFloat vibRowY = cap ? 54.0 : 96.0;
-        VFLayoutVibrationRow(gVFSettingsView, swW, vibRowY);
-        CGFloat bgRowY = vibRowY + 42.0;
+        VFLayoutHapticRows(gVFSettingsView, swW, vibRowY);
+        CGFloat bgRowY = vibRowY + 84.0;
         UIView *bgl = [gVFSettingsView viewWithTag:203];
         UIView *bgsw = [gVFSettingsView viewWithTag:103];
         if (bgl) {
@@ -665,6 +664,7 @@ static void VFHUDSettingsTapped(void) {
     if (gVFCustomBgSwitch) gVFCustomBgSwitch.on = gShowCustomBg;
     if (gVFLogSwitch) gVFLogSwitch.on = gEnableLog;
     if (gVFVibrationSwitch) gVFVibrationSwitch.on = gVFVibrationEnabled;
+    if (gVFSoundSwitch) gVFSoundSwitch.on = gVFSoundEnabled;
     VFClearSyncVisibility(gVFHostView, @"gear");
     VFLayoutHUD(gVFHostView);
     VFHUDSettingsPanelTransition(gVFSettingsShown, wasShown);
@@ -680,6 +680,7 @@ static void VFHUDSettingChanged(NSInteger tag, BOOL isOn) {
     else if (tag == 103) gShowCustomBg = isOn;
     else if (tag == 105) { gEnableLog = isOn; if (!gEnableLog) VFDiagCloseFileHandles(); }
     else if (tag == 108) { gVFVibrationEnabled = isOn; VFDiagLogf(@"VIBRATE enabled=%d", isOn ? 1 : 0); }
+    else if (tag == 109) { gVFSoundEnabled = isOn; VFDiagLogf(@"SOUND enabled=%d", isOn ? 1 : 0); }
     VFSavePrefs();
     VFClearSyncVisibility(gVFHostView, @"setting");
     VFLayoutHUD(gVFHostView);
@@ -705,6 +706,20 @@ static void VFRefreshDockButtons(void) {
     }
 }
 
+// 7.1.6: 模式切换只隐藏旧模式控件，不调用 VFHideHUD 把背景一并隐藏；
+// 背景由随后的 VFClearSyncVisibility / VFBackgroundUpdate 连续维护，避免 hide→show 闪烁。
+static void VFHideModeControlsForSwitch(void) {
+    if (gVFTimelineAxis) gVFTimelineAxis.hidden = YES;
+    for (UIView *seg in gVFTimelineAxisSegments) seg.hidden = YES;
+    for (UIView *lv in gVFTimelineLabels) lv.hidden = YES;
+    if (gVFClearButton) { gVFClearButton.hidden = YES; gVFClearButton.enabled = NO; }
+    if (gVFMemoryLabel) gVFMemoryLabel.hidden = YES;
+    if (gVFGearButton) gVFGearButton.hidden = YES;
+    if (gVFSettingsView) gVFSettingsView.hidden = YES;
+    gVFSettingsShown = NO;
+    VFCapsuleHide();
+}
+
 static void VFSwitchMode(NSInteger mode) {
     if (mode < VF_MODE_GRID || mode > VF_MODE_CAPSULE) return;
     if (mode == gVFMode) return;
@@ -716,11 +731,14 @@ static void VFSwitchMode(NSInteger mode) {
     gVFBlankExitStamp = 0.0;
     VFCapsuleResetCaches(YES);
     if (gVFSnapshotTimeCache) [gVFSnapshotTimeCache removeAllObjects];
-    VFHideHUD();
+    gVFModeSwitchBgHold = NO;
+    gVFModeSwitching = YES;
+    VFHideModeControlsForSwitch();
     VFSavePrefs();
     UIView *host = gVFHostView;
-    if (!host) return;
+    if (!host) { gVFModeSwitching = NO; return; }
     VFVisDispatch(VFEvtModeSwitch, 0, @"mode");
+    if (gVFMode == VF_MODE_CAPSULE) gVFModeSwitchBgHold = YES;
     [host setNeedsLayout];
     [host layoutIfNeeded];
     NSArray *scrolls = VFFindOuterScrolls(host);
@@ -730,20 +748,118 @@ static void VFSwitchMode(NSInteger mode) {
     }
     for (UIScrollView *sv in scrolls) {
         CGPoint co = sv.contentOffset;
-        sv.contentOffset = CGPointMake(co.x, co.y + 0.01);
-        sv.contentOffset = co;
+        // 切入胶囊后外层滚动不再承载网格偏移，必须复位到顶部，避免旧偏移把胶囊卡片顶出屏幕。
+        if (gVFMode == VF_MODE_CAPSULE) co = CGPointZero;
+        sv.contentOffset = CGPointMake(0.0, co.y + 0.01);
+        sv.contentOffset = CGPointMake(0.0, co.y);
     }
-    // Rebuild capsule chrome immediately when capsule is chosen; for grid/timeline
-    // the normal sync pass recreates the HUD/timeline labels.
-    if (gVFMode == VF_MODE_CAPSULE) {
-        VFCapsuleRequestRelayout(host);
-    }
+    // 7.1.6: 只做这一轮 host/scroll 布局；胶囊立即布局由 VFCapsuleSyncVisibility 完成，
+    // 0.06s 的胶囊二次重排仍由它自身的延迟链调度，不再额外重复调用 VFCapsuleRequestRelayout。
     VFClearSyncVisibility(host, @"mode");
+    gVFModeSwitching = NO;
+}
+
+// 7.0.6: 离场时把背景与全部 VFlow 控件放进同一个短淡出，与原生卡片退场同一节拍，
+// 避免控件/背景比卡片晚一帧硬消失的割裂感。只做 alpha 动画，不建视图、不加定时器。
+static uint32_t gVFLeaveFadeSession = 0;
+static NSInteger gVFLeaveFadeGen = 0;
+
+// 新会话或重新展示前调用：终止上一轮离场淡出，并把残留 alpha 恢复到可见基线。
+// 只动 alpha/动画，不改 hidden 语义，hidden 仍由 VFClearSyncVisibility 决定。
+static void VFLeaveFadeCancel(void) {
+    gVFLeaveFadeGen++;
+    gVFLeaveFadeSession = 0;
+    UIView *views[] = {
+        gVFCapsuleBg, gVFTimelineAxis, gVFClearButton, gVFMemoryLabel,
+        gVFGearButton, gVFSettingsView, gVFCapsuleBar, gVFCapsuleHint,
+        gVFCapsuleArrow, gVFCapsuleClearButton, gVFCapsuleMemoryLabel
+    };
+    for (unsigned i = 0; i < sizeof(views) / sizeof(views[0]); i++) {
+        UIView *v = views[i];
+        if (!v) continue;
+        [v.layer removeAllAnimations];
+        v.alpha = 1.0;
+    }
+    for (UIView *seg in gVFTimelineAxisSegments) {
+        [seg.layer removeAllAnimations];
+        seg.alpha = 1.0;
+    }
+    for (UIView *lv in gVFTimelineLabels) {
+        [lv.layer removeAllAnimations];
+        lv.alpha = 1.0;
+    }
+}
+
+static void VFLeaveFadeAddView(NSMutableArray *views, UIView *v) {
+    if (!v || v.hidden || v.alpha <= 0.001) return;
+    if (![views containsObject:v]) [views addObject:v];
+}
+
+static void VFLeaveFadeOutControlsAndBackground(UIView *host) {
+    NSInteger fadeGen = ++gVFLeaveFadeGen;
+    NSMutableArray *views = [NSMutableArray array];
+    VFLeaveFadeAddView(views, gVFCapsuleBg);
+    if (gVFTimelineAxis) VFLeaveFadeAddView(views, gVFTimelineAxis);
+    for (UIView *seg in gVFTimelineAxisSegments) VFLeaveFadeAddView(views, seg);
+    for (UIView *lv in gVFTimelineLabels) VFLeaveFadeAddView(views, lv);
+    VFLeaveFadeAddView(views, gVFClearButton);
+    VFLeaveFadeAddView(views, gVFMemoryLabel);
+    VFLeaveFadeAddView(views, gVFGearButton);
+    VFLeaveFadeAddView(views, gVFSettingsView);
+    VFLeaveFadeAddView(views, gVFCapsuleBar);
+    VFLeaveFadeAddView(views, gVFCapsuleHint);
+    VFLeaveFadeAddView(views, gVFCapsuleArrow);
+    VFLeaveFadeAddView(views, gVFCapsuleClearButton);
+    VFLeaveFadeAddView(views, gVFCapsuleMemoryLabel);
+    UIView *bg = gVFCapsuleBg;
+    BOOL bgFading = (bg && bg.superview && !bg.hidden && bg.alpha > 0.001);
+    if (bgFading) VFDiagLogf(@"7-BG hide why=hud-hide-fade phase=%s", VFStatePhaseName(&gVFVisState));
+    if (views.count == 0) return;
+    uint32_t sess = gVFVisState.session;
+    __weak UIView *wh = host;
+    [UIView animateWithDuration:0.24 delay:0.0
+                        options:(UIViewAnimationOptionCurveEaseOut |
+                                 UIViewAnimationOptionBeginFromCurrentState |
+                                 UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{
+        for (UIView *v in views) v.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        if (fadeGen != gVFLeaveFadeGen) return;
+        BOOL sameSession = (gVFVisState.session == sess);
+        BOOL sameHost = (wh && wh == gVFHostView);
+        for (UIView *v in views) {
+            if (sameSession && sameHost) {
+                v.hidden = YES;
+                v.alpha = 1.0;
+            } else if (!sameSession && v.layer.animationKeys.count == 0) {
+                // 新会话已接管或正在揭示该视图时，不让旧淡出把 alpha 永久留在 0。
+                v.alpha = 1.0;
+            }
+        }
+    }];
 }
 
 static void VFHideHUD(void) {
+    VFHapticDetachTopObserver();
+    uint32_t sess = gVFVisState.session;
+    BOOL leaveFade = (gVFVisState.phase == VFPhaseClosing && gVFClearDismissed &&
+                      !UIAccessibilityIsReduceMotionEnabled());
+    // 离场淡出期间重复的 hide 调用（同步/layout 回调）不得打断或重置淡出。
+    if (gVFLeaveFadeSession == sess && (leaveFade || gVFVisState.phase == VFPhaseHidden)) return;
     VFStateSetHUDRevealed(&gVFVisState, 0);
     [gVFSnapshotTimeCache removeAllObjects];
+    if (gVFToastLabel) { gVFToastLabel.hidden = YES; gVFToastLabel.alpha = 0.0; gVFToastLabel.userInteractionEnabled = NO; }
+    if (leaveFade) {
+        // 先保留控件可见用于同一个淡出；只关交互，不提前 hidden。
+        if (gVFClearButton) gVFClearButton.enabled = NO;
+        gVFSettingsShown = NO;
+        gVFLeaveFadeSession = sess;
+        VFCapsuleHideForLeaveFade();
+        VFLeaveFadeOutControlsAndBackground(gVFHostView);
+        return;
+    }
+    // 硬隐藏路径不保留旧淡出动画，防止下一次展示被上一轮 completion 误隐藏。
+    VFLeaveFadeCancel();
     if (gVFTimelineAxis) gVFTimelineAxis.hidden = YES;
     for (UIView *seg in gVFTimelineAxisSegments) seg.hidden = YES;
     for (UIView *lv in gVFTimelineLabels) lv.hidden = YES;
@@ -751,15 +867,20 @@ static void VFHideHUD(void) {
     if (gVFMemoryLabel) gVFMemoryLabel.hidden = YES;
     if (gVFGearButton) gVFGearButton.hidden = YES;
     if (gVFSettingsView) gVFSettingsView.hidden = YES;
-    if (gVFToastLabel) { gVFToastLabel.hidden = YES; gVFToastLabel.alpha = 0.0; gVFToastLabel.userInteractionEnabled = NO; }
     gVFSettingsShown = NO;
     VFCapsuleHide();
+    // 7.0.2: HUD hide no longer directly destroys background visibility.
+    // VFBackgroundUpdate decides by session/mode/custom-bg/on-screen rules; an active
+    // session keeps its background even while controls are temporarily hidden.
+    VFBackgroundUpdate(gVFHostView, @"hud-hide");
 }
 
 // explicit "we are leaving the switcher" hide (cheap, no polling).
 static void VFClearHideForLeave(void) {
+    VFInvalidateOuterScrollCache();
+    VFHapticDetachTopObserver();
+    gVFAppearSyncGen++;
     VFDragScrimReset();
-    // 6.4.0: 一次退出会被多个 SpringBoard hook 连续调用；状态机已处于离场锁定且未展示时直接返回。
     if (gVFClearDismissed && !gVFClearPresented) return;
     gVFLastLeaveAt = CFAbsoluteTimeGetCurrent();
     VFDiagDumpHUDState(@"leave-before");
@@ -768,7 +889,12 @@ static void VFClearHideForLeave(void) {
     VFThemeInvalidateForNewSession();
     // 退出后只保留 0.25s 一次复核；日志关闭时不排队不执行。
     if (VFDiagActive()) {
+        UIView *dh = gVFHostView;
+        uint32_t dsess = gVFVisState.session;
+        __weak UIView *wdh = dh;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *h = wdh;
+            if (!h || h != gVFHostView || gVFVisState.session != dsess) return;
             if (!gVFClearDismissed || gVFClearPresented) return;
             VFDiagDumpHUDState(@"leave-late-0.25");
         });
@@ -797,7 +923,6 @@ static BOOL VFCardsVisibleForHUD(UIView *host) {
         if (VFIsCardContainerClass(cn) && v.window && !v.hidden && v.alpha > 0.12) {
             CGRect r = [v convertRect:v.bounds toView:host];
             CGRect vis = CGRectIntersection(r, host.bounds);
-            // 6.3.42: 侧栏胶囊卡片较小且靠边，降低就绪阈值，让控件/HUD 与卡片同步出现，不等到卡片长到 18% 屏高以后。
             CGFloat need = VFCapsuleSideMode() ? 0.08 : 0.18;
             if (vis.size.width > host.bounds.size.width * need &&
                 vis.size.height > host.bounds.size.height * need) return YES;
@@ -846,22 +971,20 @@ static void VFClearSyncVisibility(UIView *root, NSString *why) {
     if (gVFHostView && hv != gVFHostView) return;
     if (VFClearLeaveSuppressed()) { VFHideHUD(); return; }
     BOOL onScreen = VFClearSwitcherOnScreen(hv);
-    VFCustomBackgroundSync(hv);
-    BOOL cardsReady = gVFHUDRevealed || VFCardsVisibleForHUD(hv);
-    // 6.3.46: 胶囊控件的布局/揭示不再等卡片达到 8% 阈值。双击 Home 呼出时卡片会先放大，
+    BOOL anyCards = VFCardsVisibleForHUD(hv);
+    BOOL cardsReady = gVFHUDRevealed || anyCards;
     // 旧逻辑要等约 0.3s 才放行胶囊控件，造成“卡片先出现、图标栏/✕/内存慢半拍”。胶囊只在 host 已上屏且
     // 已确认为 presented 时立即同步，实际揭示门控与退避重试由 VFCapsuleRevealChrome 内部负责。
     BOOL capsuleMode = (gVFMode == VF_MODE_CAPSULE);
     BOOL allowClearing = (capsuleMode && gClearing && !gVFClearDismissed);
-    BOOL baseWant = (gEnabled && !gVFExiting &&
+    BOOL baseWant = (gEnabled &&
                      (allowClearing || !gClearing) &&
                      !gVFClearDismissed && gVFClearPresented && onScreen &&
                      (capsuleMode || cardsReady));
     if (!baseWant) {
-        // 6.4.2: 呼出过渡窗口内的瞬态 onScreen/cardsReady NO 不取消揭示动画，
         // 避免上滑呼出时控件先显后隐再显的闪烁；真正退场会由 Dismiss 事件同步隐藏。
         if (gEnabled && gVFVisState.phase == VFPhaseOpening &&
-            !gVFExiting && !gVFClearDismissed) return;
+            !gVFClearDismissed) return;
         VFHideHUD();
         return;
     }
@@ -869,11 +992,12 @@ static void VFClearSyncVisibility(UIView *root, NSString *why) {
     // Keep capsule chrome visible during clear-all (cards disappear sequentially).
     if (gVFMode == VF_MODE_CAPSULE && gClearing) {
         VFCapsuleSyncVisibility(hv, why);
-        VFCustomBackgroundSync(hv);
+        VFBackgroundUpdate(hv, why);
         return;
     }
 
     BOOL firstReveal = !gVFHUDRevealed;
+    if (firstReveal) VFLeaveFadeCancel();
     VFStateSetHUDRevealed(&gVFVisState, 1);
     if (firstReveal) {
         gVFSelectedIndex = VFIndexForMostRecentLayout();
@@ -888,14 +1012,13 @@ static void VFClearSyncVisibility(UIView *root, NSString *why) {
         // Capsule draws its own background / icon bar / ✕ / memory row. Reuse only the
         // shared gear button + settings panel (top-right) for mode switching.
         VFCapsuleSyncVisibility(hv, why);
-        VFCustomBackgroundSync(hv);
         UIView *anchor = VFClearAnchorView(hv);
         if (anchor) {
             VFEnsureHUDViews(hv);
             if (gVFMemoryLabel) gVFMemoryLabel.hidden = YES;
             if (gVFClearButton) { gVFClearButton.hidden = YES; gVFClearButton.enabled = NO; }
-            // 6.4.5: 共享齿轮也跟随卡片/控件揭示状态，不能在空卡片过渡里提前出现在桌面。
-            BOOL showGear = (gVFCapsuleChromeShown || VFCardsVisibleForHUD(hv) || (gClearing && !gVFClearDismissed));
+            // 7.0.5: keep the gear on the same reveal beat as capsule chrome + background.
+            BOOL showGear = (gVFCapsuleChromeShown || (gClearing && !gVFClearDismissed));
             if (gVFGearButton) {
                 gVFGearButton.hidden = !showGear;
                 if (showGear) [anchor bringSubviewToFront:gVFGearButton];
@@ -908,6 +1031,7 @@ static void VFClearSyncVisibility(UIView *root, NSString *why) {
             if (gVFGearButton && !gVFGearButton.hidden) [anchor bringSubviewToFront:gVFGearButton];
             if (gVFSettingsView && !gVFSettingsView.hidden) [anchor bringSubviewToFront:gVFSettingsView];
         }
+        VFBackgroundUpdate(hv, why ?: @"sync");
         return;
     }
 
@@ -933,5 +1057,5 @@ static void VFClearSyncVisibility(UIView *root, NSString *why) {
     }
     if (gVFSettingsView) gVFSettingsView.hidden = !gVFSettingsShown;
     VFLayoutHUD(hv);
-    VFCustomBackgroundSync(hv);
+    VFBackgroundUpdate(hv, why ?: @"sync");
 }

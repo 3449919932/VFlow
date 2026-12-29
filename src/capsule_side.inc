@@ -1,12 +1,12 @@
+// VFlow 7.0 module: capsule_side.inc
+
 // VFlow 6.3.12: 胶囊侧栏/竖向双卡分支（从 VFCapsule.inc 拆出，保持可维护性）
 
-// 6.3.44: 离开后台（点应用/空白退场等）后，只有新的呼出上划手势或显式打开才算重新进入。
 // 不再按固定时间窗口放行，也不依赖时真时假的 isAnySwitcherVisible，避免正常上划时控件闪烁。
 static BOOL VFClearLeaveSuppressed(void) {
     return VFStateSuppressed(&gVFVisState) != 0;
 }
 
-// 6.3.42: 胶囊背景必须始终在任务卡片滚动层之下；SpringBoard 重排/重加滚动层后若背景跑到上层，
 // 会整屏盖住卡片，只剩 HUD/侧栏悬浮，点击卡片区域被当成空白（TAP-BLANK-DISMISS）。
 static void VFCapsuleEnsureBgOrder(UIView *host) {
     UIView *bg = gVFCapsuleBg;
@@ -223,7 +223,6 @@ static void VFCapsuleLayoutSide(UIView *host, VFLayout L, CGFloat W, CGFloat H, 
         VFCapsuleSetFrameIfChanged(gVFCapsuleBarScroll, CGRectMake(0.0, 40.0, barW, MAX(0.0, barH - 42.0)));
         if (gVFCapsuleSideToggle) {
             VFCapsuleSetHiddenIfChanged(gVFCapsuleSideToggle, NO);
-            // 6.3.21: 右侧图标栏时切换按钮与右上角设置齿轮同宽、同圆角、同中心 X。
             CGFloat toggleS = kVFHUDGearSize;
             CGFloat toggleX = (barW - toggleS) * 0.5;
             if (sideRight) {
@@ -262,13 +261,12 @@ static void VFCapsuleLayoutSide(UIView *host, VFLayout L, CGFloat W, CGFloat H, 
 }
 
 static void VFCapsuleCancelDeleteSettle(void) {
-    // 6.3.12: 新手势/拖动或切换停靠时使旧 settle 定时器失效。
     gVFCapsuleDeleteSettleGen++;
 }
 
-static void VFCapsuleSettlePass(UIView *host) {
-    if (!host || !gVFCapsuleVisible || gVFExiting) return;
-    if (gVFPanActive || gVFCapsuleBarDragging) return;
+static BOOL VFCapsuleSettlePass(UIView *host) {
+    if (!host || !gVFCapsuleVisible) return NO;
+    if (gVFPanActive || gVFCapsuleBarDragging) return NO;
     [host setNeedsLayout];
     [host layoutIfNeeded];
     NSArray *scrolls = VFFindOuterScrolls(host);
@@ -285,28 +283,83 @@ static void VFCapsuleSettlePass(UIView *host) {
     VFCapsuleLayout(host);
     VFCapsuleApplyKnownFallbacks(host);
     VFDiagLogf(@"CAP-SETTLE count=%lu sel=%ld", (unsigned long)VFRecentAppCount(), (long)gVFSelectedIndex);
+    return YES;
 }
 
-// 6.3.12：并入独立版 1.0.7 的删卡后收敛逻辑：删除事务/动画晚于 0.03s 完成时，
+// 7.0.7 perf P0-4: 删卡 settle 的轻量状态签名。
+// 仅包含会决定胶囊布局/图标栏/卡片槽位的状态；任一变化都会让后续探针重新执行完整 settle，
+// 避免系统延迟布局、应用数量变化、选中项夹紧或尺寸/方向变化被提前结束漏掉。
+static uint64_t VFCapsuleSettleMix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static uint64_t VFCapsuleSettleSignature(UIView *host) {
+    uint64_t h = 1469598103934665603ULL;
+    if (!host) return 0;
+    CGRect hb = host.bounds;
+    h = VFCapsuleSettleMix(h, (uint64_t)gVFMode);
+    h = VFCapsuleSettleMix(h, (uint64_t)gVFCapsuleDock);
+    h = VFCapsuleSettleMix(h, (uint64_t)(int64_t)gVFSelectedIndex);
+    h = VFCapsuleSettleMix(h, (uint64_t)llround(gVFNativeScale * 10000.0));
+    h = VFCapsuleSettleMix(h, (uint64_t)llround(hb.size.width * 100.0));
+    h = VFCapsuleSettleMix(h, (uint64_t)llround(hb.size.height * 100.0));
+    h = VFCapsuleSettleMix(h, (uint64_t)llround(gVFSafeTopInset * 100.0));
+    h = VFCapsuleSettleMix(h, (uint64_t)llround(gVFSafeBottomInset * 100.0));
+    NSArray *layouts = VFRecentLayoutsSafe();
+    h = VFCapsuleSettleMix(h, (uint64_t)layouts.count);
+    for (id l in layouts) {
+        NSString *bid = VFLayoutBundleID(l);
+        h = VFCapsuleSettleMix(h, (uint64_t)(bid ? bid.hash : 0));
+    }
+    if (gVFCapsuleBar) {
+        CGSize bs = gVFCapsuleBar.bounds.size;
+        h = VFCapsuleSettleMix(h, (uint64_t)llround(bs.width * 100.0));
+        h = VFCapsuleSettleMix(h, (uint64_t)llround(bs.height * 100.0));
+    }
+    if (gVFCapsuleBarScroll) {
+        CGSize cs = gVFCapsuleBarScroll.contentSize;
+        CGSize fs = gVFCapsuleBarScroll.bounds.size;
+        h = VFCapsuleSettleMix(h, (uint64_t)llround(cs.width * 100.0));
+        h = VFCapsuleSettleMix(h, (uint64_t)llround(fs.width * 100.0));
+        h = VFCapsuleSettleMix(h, (uint64_t)llround(fs.height * 100.0));
+    }
+    return h;
+}
+
 // 多补几次幂等重排，避免下一张卡停在旧槽位不整体上移。
 static void VFCapsuleScheduleDeleteSettle(UIView *host) {
     UIView *hv = host ?: gVFHostView;
     if (!hv) return;
     NSInteger gen = ++gVFCapsuleDeleteSettleGen;
+    uint32_t sess = gVFVisState.session;
     VFCapsuleRequestRelayout(hv);
     const double delays[] = {0.08, 0.18, 0.32, 0.52, 0.80};
+    __block uint64_t lastSig = 0;
+    __block NSUInteger fullPasses = 0;
     for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
         __weak UIView *wh = hv;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (gen != gVFCapsuleDeleteSettleGen || !gVFCapsuleVisible || gVFExiting) return;
+        double t = delays[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIView *h = wh;
-            if (!h) return;
+            if (!VF7SessionValidForMode(sess, h, VF_MODE_CAPSULE)) return;
+            if (gen != gVFCapsuleDeleteSettleGen || !gVFCapsuleVisible) return;
             NSInteger n = (NSInteger)VFRecentAppCount();
             if (n > 0) {
                 if (gVFSelectedIndex >= n) gVFSelectedIndex = n - 1;
                 if (gVFSelectedIndex < 0) gVFSelectedIndex = 0;
             }
-            VFCapsuleSettlePass(h);
+            uint64_t sig = VFCapsuleSettleSignature(h);
+            // 前 3 个时间点（0.08/0.18/0.32s）始终执行完整 settle，覆盖系统延迟布局窗口；
+            // 之后的探针仍保留（不提前拆除定时点），仅当状态与上一次完整 settle 完全一致时跳过重活。
+            if (t >= 0.5 && fullPasses >= 3 && lastSig != 0 && sig == lastSig) {
+                VFDiagLogf(@"CAP-SETTLE-SKIP t=%.2f count=%lu sel=%ld",
+                          t, (unsigned long)VFRecentAppCount(), (long)gVFSelectedIndex);
+                return;
+            }
+            if (!VFCapsuleSettlePass(h)) return;
+            lastSig = VFCapsuleSettleSignature(h);
+            fullPasses += 1;
         });
     }
 }

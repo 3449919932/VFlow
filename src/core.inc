@@ -1,3 +1,6 @@
+// VFlow 7.0 module: core.inc
+// 7.0.1 rewrite: generated from verified platform behavior with unified session layer.
+
 // VFlow 5.0 module: VFCommon.inc
 // 职责：公共基础层：头文件、全局状态、跨模块前置声明、滚动冻结清理
 // 注意：本文件由 Tweak.x 按依赖顺序包含，只通过共享契约与其它层交互。
@@ -21,19 +24,239 @@
 #import <mach/vm_statistics.h>
 #import <sys/sysctl.h>
 
-// 4.55.7: test build — hand ALL switcher exit paths back to SpringBoard native.
 #import <stdio.h>
 #import <math.h>
 #import <unistd.h>
 #import <dispatch/dispatch.h>
-#include "VFState.inc"
+// VFlow 6.4.0: pure-C switcher visibility state machine.
+// 职责：只描述“后台是否处于呼出/展示/退场”，不依赖 UIKit，不读写视图。
+// 所有 hook 只投递事件，由 VFStateReduce 统一决定状态与副作用（隐藏 / 同步显示）。
+// 本文件会被 scripts/test_state.sh 直接作为 C 源编译测试。
+
+#include <stdint.h>
+
+typedef enum {
+    VFPhaseHidden = 0,  // 未展示（初始或已彻底退场）
+    VFPhaseArmed,       // 已收到呼出手势/显式打开，等待系统可见确认
+    VFPhaseOpening,     // 已确认展示，仍处于呼出过渡；忽略瞬态不可见回调
+    VFPhaseOpen,        // 已稳定展示
+    VFPhaseClosing      // 明确离场，屏蔽旧回调直到新的呼出授权
+} VFPhase;
+
+typedef enum {
+    VFEvtGestureBegan = 0,
+    VFEvtGestureEnded,       // flag = 1 表示手势结束时宿主已在屏，0 表示尚未在屏
+    VFEvtToggleOpen,         // Home 键/外部显式打开
+    VFEvtToggleClose,
+    VFEvtAppearWillAuth,     // viewWillAppear 且系统权威可见
+    VFEvtAppearDidAuth,      // viewDidAppear 且系统权威可见
+    VFEvtAppearDidNoAuth,    // viewDidAppear 但系统可见态为 NO（需要手势/显式打开授权）
+    VFEvtScrollEnabledYes,
+    VFEvtScrollEnabledNo,
+    VFEvtLayoutVisible,
+    VFEvtLayoutHidden,
+    VFEvtDismiss,            // 点应用/空白/返回桌面等明确离场
+    VFEvtModeSwitch,
+    VFEvtClearHide,          // 非胶囊模式一键清空时主动隐藏 HUD
+    VFEvtOpenSettled,        // 呼出过渡结束（过渡完成回调/兜底检查点）
+    VFEvtSystemDismissBegin,
+    VFEvtSystemDismissEnd,
+    VFEvtCardsVisible          // 宿主已上屏且真实卡片可见：兜底恢复慢速/异常时序下漏判的呼出
+} VFVisEvent;
+
+enum {
+    VFEffectNone   = 0,
+    VFEffectHide   = 1u << 0,
+    VFEffectSync   = 1u << 1
+};
+
+typedef struct {
+    VFPhase phase;
+    uint8_t dismissLock;   // 离场抑制：只有新的呼出授权（手势/显式打开/权威可见）能解除
+    uint8_t systemDismiss; // 系统 dismiss 同步调用期间的重入保护
+    uint8_t hudRevealed;   // 渲染层标志：网格/时间线 HUD 已显示
+    uint8_t capsuleVisible;// 渲染层标志：胶囊控件已显示
+    uint32_t session;      // 每次进入呼出/退场递增，便于后续失效旧回调
+} VFVisState;
+
+static inline int VFStatePresented(const VFVisState *s) {
+    return s && (s->phase == VFPhaseOpening || s->phase == VFPhaseOpen);
+}
+
+static inline int VFStateDismissed(const VFVisState *s) {
+    return s && s->dismissLock != 0;
+}
+
+static inline int VFStateSuppressed(const VFVisState *s) {
+    return s && s->dismissLock != 0;
+}
+
+static inline int VFStateInSystemDismiss(const VFVisState *s) {
+    return s && s->systemDismiss != 0;
+}
+
+static inline const char *VFStatePhaseName(const VFVisState *s) {
+    if (!s) return "?";
+    switch (s->phase) {
+        case VFPhaseHidden: return "hidden";
+        case VFPhaseArmed: return "armed";
+        case VFPhaseOpening: return "opening";
+        case VFPhaseOpen: return "open";
+        case VFPhaseClosing: return "closing";
+        default: return "?";
+    }
+}
+
+static inline uint32_t VFStateClose(VFVisState *s) {
+    if (!s) return VFEffectNone;
+    // 已处于离场锁定状态时保持幂等，避免重复隐藏/重复日志/重复定时器。
+    if (s->phase == VFPhaseClosing && s->dismissLock) return VFEffectNone;
+    s->phase = VFPhaseClosing;
+    s->dismissLock = 1;
+    s->hudRevealed = 0;
+    s->capsuleVisible = 0;
+    s->session++;
+    return VFEffectHide;
+}
+
+static inline uint32_t VFStateOpen(VFVisState *s) {
+    if (!s) return VFEffectNone;
+    if (s->phase != VFPhaseOpening && s->phase != VFPhaseOpen) {
+        s->phase = VFPhaseOpening;
+        s->session++;
+    }
+    s->dismissLock = 0;
+    return VFEffectSync;
+}
+
+static inline uint32_t VFStateReduce(VFVisState *s, VFVisEvent ev, int flag) {
+    if (!s) return VFEffectNone;
+
+    switch (ev) {
+        case VFEvtGestureBegan:
+            if (s->systemDismiss) return VFEffectNone;
+            // 退场同一次上滑手势的延迟 didBeginGesture 不授权重新打开，避免控件残留在桌面/应用上。
+            if (!flag) return VFEffectNone;
+            s->dismissLock = 0;
+            if (s->phase == VFPhaseClosing || s->phase == VFPhaseHidden) {
+                s->phase = VFPhaseArmed;
+                s->session++;
+            }
+            return VFEffectNone;
+
+        case VFEvtGestureEnded:
+            if (s->systemDismiss) return VFEffectNone;
+            if (flag) {
+                if (s->phase == VFPhaseArmed) return VFStateOpen(s);
+                if (s->phase == VFPhaseOpening || s->phase == VFPhaseOpen) return VFEffectSync;
+                return VFEffectNone;
+            }
+            // 手势结束时宿主还未在屏：交给 AppearDid/OpenSettled 判定，不立即隐藏已展开的控件。
+            return VFEffectNone;
+
+        case VFEvtToggleOpen:
+            if (s->systemDismiss) return VFEffectHide;
+            return VFStateOpen(s);
+
+        case VFEvtToggleClose:
+        case VFEvtDismiss:
+            return VFStateClose(s);
+
+        case VFEvtClearHide:
+            return VFStateClose(s);
+
+        case VFEvtAppearWillAuth:
+            if (s->systemDismiss) return VFEffectNone;
+            s->dismissLock = 0;
+            if (s->phase != VFPhaseOpening && s->phase != VFPhaseOpen) {
+                s->phase = VFPhaseOpening;
+                s->session++;
+            }
+            return VFEffectNone;
+
+        case VFEvtAppearDidAuth:
+            if (s->systemDismiss) return VFEffectNone;
+            if (s->dismissLock) return VFEffectNone;
+            return VFStateOpen(s);
+
+        case VFEvtAppearDidNoAuth:
+            if (s->systemDismiss) return VFEffectNone;
+            if (s->dismissLock) return VFEffectNone;
+            if (s->phase == VFPhaseArmed) return VFStateOpen(s);
+            if (s->phase == VFPhaseOpening || s->phase == VFPhaseOpen) return VFEffectSync;
+            return VFEffectNone;
+
+        case VFEvtScrollEnabledYes:
+        case VFEvtLayoutVisible:
+            if (s->systemDismiss) return VFEffectNone;
+            if (s->dismissLock) return VFEffectNone;
+            if (s->phase == VFPhaseOpening || s->phase == VFPhaseOpen) return VFEffectSync;
+            // 初始 Hidden 或旧会话遗留回调不再直接打开控件。
+            if (s->phase == VFPhaseArmed) return VFStateOpen(s);
+            return VFEffectNone;
+
+        case VFEvtScrollEnabledNo:
+        case VFEvtLayoutHidden:
+            if (s->systemDismiss) return VFEffectNone;
+            // 呼出过程中（Armed/Opening）的瞬态 NO 不触发隐藏，根治上滑呼出闪烁。
+            if (s->phase == VFPhaseArmed || s->phase == VFPhaseOpening) return VFEffectNone;
+            if (s->phase == VFPhaseOpen || (s->phase == VFPhaseHidden && !s->dismissLock)) {
+                return VFStateClose(s);
+            }
+            return VFEffectNone;
+
+        case VFEvtModeSwitch:
+            if (s->systemDismiss) return VFEffectNone;
+            if (s->phase == VFPhaseOpening || s->phase == VFPhaseOpen) s->dismissLock = 0;
+            return VFEffectNone;
+
+        case VFEvtOpenSettled:
+            if (s->phase == VFPhaseOpening) {
+                s->phase = VFPhaseOpen;
+                s->dismissLock = 0;
+                return VFEffectNone;
+            } else if (s->phase == VFPhaseArmed) {
+                // 等了一整个呼出窗口仍未被任何可见信号确认，视为取消手势。
+                s->phase = VFPhaseHidden;
+                s->dismissLock = 1;
+                s->session++;
+            }
+            return VFEffectNone;
+
+        case VFEvtSystemDismissBegin:
+            s->systemDismiss = 1;
+            return VFEffectNone;
+
+        case VFEvtSystemDismissEnd:
+            s->systemDismiss = 0;
+            return VFEffectNone;
+
+        case VFEvtCardsVisible:
+            if (s->systemDismiss) return VFEffectNone;
+            if (!flag) return VFEffectNone;
+            s->dismissLock = 0;
+            if (s->phase == VFPhaseClosing || s->phase == VFPhaseHidden) return VFStateOpen(s);
+            if (s->phase == VFPhaseOpening || s->phase == VFPhaseOpen) return VFEffectSync;
+            return VFEffectNone;
+
+        default:
+            return VFEffectNone;
+    }
+}
+
+static inline void VFStateSetHUDRevealed(VFVisState *s, int on) {
+    if (s) s->hudRevealed = on ? 1 : 0;
+}
+
+static inline void VFStateSetCapsuleVisible(VFVisState *s, int on) {
+    if (s) s->capsuleVisible = on ? 1 : 0;
+}
 
 #pragma mark - State
 
 static BOOL gEnabled = YES;
 static BOOL gSpoofPadIdiom = NO;
 static BOOL gClearing = NO;
-static BOOL gVFExiting = NO;
 static double gVFLastLeaveAt = 0.0;   // 6.4.2: 最近一次离场触发时间，用于过滤退场同一次手势的延迟回调
 
 static NSUInteger gVFCachedCount = 0;
@@ -51,6 +274,10 @@ static BOOL VFPointInModuleExclusion(CGPoint p) {
 #define VF_MODE_TIMELINE 1
 #define VF_MODE_CAPSULE 2
 static NSInteger gVFMode = VF_MODE_CAPSULE;
+// 7.1.6: 同一后台会话内切换模式时，背景不跟随旧 HUD 隐藏再重建；保留到胶囊控件揭示完成。
+static BOOL gVFModeSwitchBgHold = NO;
+// 7.1.9: 模式切换期间布局回调不得抢先隐藏/重算背景，避免壁纸闪烁。
+static BOOL gVFModeSwitching = NO;
 static CGFloat gVFNativeScale = 0.42;     // default per-mode scale (set in VFLoadPrefs)
 static BOOL gVFLayoutLandscape = NO;
 static CGFloat gVFLastGridOffsetY = 0.0;
@@ -66,7 +293,6 @@ static UIView *gVFTimelineAxis = nil;
 static NSArray *gVFTimelineLabels = nil;
 static NSArray *gVFTimelineAxisSegments = nil;
 static NSMutableDictionary *gVFSnapshotTimeCache = nil;
-// 6.4.0: 显隐渲染标志统一由 gVFVisState 管理（见 VFState.inc / VFVisibility.inc）
 
 // Capsule mode: only two cards are shown (selected on the left, next app on the right).
 static NSInteger gVFSelectedIndex = 0;
@@ -78,26 +304,25 @@ static __weak UILabel *gVFCapsuleHint = nil;
 static __weak UILabel *gVFCapsuleArrow = nil;
 static __weak UIButton *gVFCapsuleClearButton = nil;
 static __weak UILabel *gVFCapsuleMemoryLabel = nil;
-// 6.3.11: 胶囊图标栏位置：0=底部（原胶囊基线），1=右侧，2=左侧（1/2 使用独立竖向双卡布局）。
 static NSInteger gVFCapsuleDock = 0;
 static BOOL gVFCapsuleSideRight = YES;
-// 6.3.12: 侧栏胶囊几何常量集中定义，避免 VFGeometry 与 VFCapsuleSide 双份硬编码漂移。
 static const CGFloat kVFCapsuleSideBarW = 62.0;
 static const CGFloat kVFCapsuleSideBarEdge = 4.0;
 static const CGFloat kVFCapsuleSideCorridorW = 94.0;
 static const CGFloat kVFCapsuleSideCardScale = 0.3813;
-// 6.3.21: 设置齿轮与侧栏切换按钮共用尺寸/右距，保证两者垂直对齐。
 static const CGFloat kVFHUDGearSize = 32.0;
 static const CGFloat kVFHUDGearRightInset = 10.0;
 static CGFloat gVFCapsuleCardScale = kVFCapsuleSideCardScale;
 static void VFCapsuleCancelDeleteSettle(void);
 static __weak UIButton *gVFCapsuleSideToggle = nil;
+static BOOL gVFCapsuleBottomBarSuspended = NO;
 static BOOL VFCapsuleSideMode(void) { return (gVFMode == VF_MODE_CAPSULE && gVFCapsuleDock != 0); }
 
 static void VFCapsuleEnsure(UIView *host);
 static void VFCapsuleLayout(UIView *host);
 static void VFCapsuleSyncVisibility(UIView *root, NSString *why);
 static void VFCapsuleHide(void);
+static void VFCapsuleHideForLeaveFade(void);
 static void VFCapsuleRebuildBar(UIView *host);
 static void VFCapsuleRequestRelayout(UIView *host);
 static void VFCapsuleDockChanged(UIView *host);
@@ -114,11 +339,14 @@ static BOOL VFClearTryStageCardDelete(NSString *bid, id killer, SEL bulkSel, voi
 static void VFStampAppLastUsed(NSString *bid, NSDate *when);
 static void VFSavePrefs(void);
 static void VFClearSyncVisibility(UIView *root, NSString *why);
+static void VFRecoverAttempt(UIView *hv, uint32_t session, int attempt, NSInteger mode);
 static NSInteger VFIndexForMostRecentLayout(void);
 static void VFSwitchMode(NSInteger mode);
-static void VFCustomBackgroundSync(UIView *host);
+static void VFBackgroundUpdate(UIView *host, NSString *why);
+static BOOL VFBackgroundIsConsistent(UIView *host);
 static NSString *VFMemoryString(void);
 static void VFCapsuleInvalidateBgCache(void);
+static UIImage *VFCapsuleLoadBg(void);
 static void VFThemeInvalidateBgRev(void);
 
 static NSInteger cardStyle = 2;
@@ -130,6 +358,9 @@ static double horizSpacingLand = 50.0;
 
 // Weak reference to the switcher's host view (SBFluidSwitcherTouchPassThroughView).
 static __weak UIView *gVFHostView = nil;
+// 7.1.1 perf P0-2: generation for the single active appear-sync chain; bumped on
+// every new appearance/leave so stale delayed checks exit before doing work.
+static NSInteger gVFAppearSyncGen = 0;
 
 // Horizontal swipe-to-delete state (window-coordinate screenshot overlay).
 static BOOL gVFPanActive = NO;
@@ -176,13 +407,14 @@ static UISwitch *gVFCustomBgSwitch = nil;
 static BOOL gShowCustomBg = YES;
 static UISwitch *gVFLogSwitch = nil;
 static BOOL gEnableLog = NO; // 6.3.45: 默认关闭诊断日志，避免主线程 I/O 与发热
-static BOOL gVFVibrationEnabled = YES; // 6.3.32: 三种样式统一震动开关
+static BOOL gVFVibrationEnabled = YES; // 三种样式统一触感震动开关
+static BOOL gVFSoundEnabled = YES;     // 清脆“哒”提示音开关（与震动独立）
 static UISwitch *gVFVibrationSwitch = nil;
+static UISwitch *gVFSoundSwitch = nil;
 static UILabel *gVFToastLabel = nil;
 static UILabel *gVFHintLabel = nil;
 static BOOL gVFSettingsShown = NO;
 
-// 6.3.16: 设置面板淡入淡出（状态仍由 VFHUD 的 hidden 属性与 gVFSettingsShown 决定）。
 static void VFHUDSettingsPanelTransition(BOOL show, BOOL wasShown) {
     UIView *sv = gVFSettingsView;
     if (!sv || UIAccessibilityIsReduceMotionEnabled()) return;
@@ -212,7 +444,6 @@ static void VFHUDSettingsPanelTransition(BOOL show, BOOL wasShown) {
     }
 }
 static __weak UIView *gVFClearAnchorWeak = nil;
-// 6.4.0: 统一显隐状态机（替换 6.3.x 的 presented/dismissed/leaveStamp/gestureStamp 多份隐式状态）。
 static VFVisState gVFVisState = { VFPhaseHidden, 0, 0, 0, 0, 0 };
 #define gVFClearPresented (VFStatePresented(&gVFVisState))
 #define gVFClearDismissed (VFStateDismissed(&gVFVisState))
@@ -242,14 +473,12 @@ static BOOL VFPointInHUD(UIView *root, CGPoint p);
 
 #pragma mark - Diagnostic layer (6.2.3 read-only probe)
 // 只记录层级、frame、alpha、hidden、transform 和 bundleID；不改视图状态。
-static NSString *const kVFFlowVersion = @"6.4.11";
+static NSString *const kVFFlowVersion = @"7.1.9";
 static BOOL gVFDiagEnabled = YES;
-// 6.3.45: 诊断日志异步串行写盘，主线程只做内存入队与格式化；默认关闭 gEnableLog。
 static BOOL VFDiagActive(void) {
     return gVFDiagEnabled && gEnableLog;
 }
 
-// 6.3.15: 只选当前安装形态对应的唯一日志路径，避免 Rootless 同时写两份、复制时内容重复。
 static NSString *VFDiagActiveLogPath(void) {
     static NSString *path = nil;
     static dispatch_once_t once;
@@ -363,7 +592,6 @@ static void VFDiagWriteLine(NSString *line) {
     });
 }
 
-// 6.3.13: 胶囊布局幂等写入辅助。
 static void VFCapsuleSetFrameIfChanged(UIView *v, CGRect r) {
     if (v && !CGRectEqualToRect(v.frame, r)) v.frame = r;
 }
@@ -400,7 +628,6 @@ static void VFDiagLog(NSString *fmt, ...) {
     NSString *line = [NSString stringWithFormat:@"[%12.3f] VFlow %@ %@\n", CFAbsoluteTimeGetCurrent(), kVFFlowVersion, msg];
     VFDiagWriteLine(line);
 }
-// 6.4.3: 只有日志真正开启时才求值格式化参数；避免关闭日志时仍执行视图树扫描、字符串拼接等昂贵参数计算。
 #define VFDiagLogf(...) do { if (VFDiagActive()) VFDiagLog(__VA_ARGS__); } while (0)
 
 static id VFDiagIvarObject(id obj, const char *name) {
@@ -441,7 +668,6 @@ static void VFDiagDescribeNamedView(NSString *name, id value, UIView *host) {
     }
 }
 
-// 6.3.15: HUD 是否仍有可见控件；退出后若还有可见项则视为异常并输出完整快照。
 // bit0 clearButton bit1 memoryLabel bit2 gear bit3 settings bit4 toast
 // bit5 capsuleBg bit6 capsuleBar bit7 capsuleBarScroll bit8 capsuleHint bit9 capsuleArrow
 // bit10 capsuleClearButton bit11 capsuleMemoryLabel
@@ -467,9 +693,9 @@ static unsigned VFDiagHUDVisibilityMask(void) {
 static void VFDiagDumpHUDState(NSString *why) {
     if (!VFDiagActive()) return;
     unsigned visMask = VFDiagHUDVisibilityMask();
-    VFDiagLogf(@"HUDDUMP why=%@ mode=%ld phase=%s presented=%d dismissed=%d exiting=%d clearing=%d vis=0x%x",
+    VFDiagLogf(@"HUDDUMP why=%@ mode=%ld phase=%s presented=%d dismissed=%d clearing=%d vis=0x%x",
               why ?: @"?", (long)gVFMode, VFStatePhaseName(&gVFVisState), (int)gVFClearPresented, (int)gVFClearDismissed,
-              (int)gVFExiting, (int)gClearing, visMask);
+              (int)gClearing, visMask);
     BOOL anomaly = (gVFClearDismissed && visMask != 0);
     if (!anomaly) return;
     UIView *host = gVFHostView;
@@ -525,8 +751,9 @@ static void VFFreezePanScrolls(void) {
     for (NSUInteger i = 0; i < n; i++) {
         UIScrollView *sv = gVFPanScrolls[i];
         if (![sv isKindOfClass:[UIScrollView class]]) continue;
-        VFClearOwnSetScrollEnabled(sv, NO);
-        sv.panGestureRecognizer.enabled = NO;
+        // 7.0.1: Changed 每帧只在状态确实变化时写属性，避免重复触发 setter/hook。
+        if (sv.scrollEnabled) VFClearOwnSetScrollEnabled(sv, NO);
+        if (sv.panGestureRecognizer.enabled) sv.panGestureRecognizer.enabled = NO;
         CGPoint s = [gVFPanScrollStarts[i] CGPointValue];
         CGPoint co = sv.contentOffset;
         if (fabs(co.y - s.y) > 0.01) {
@@ -590,7 +817,6 @@ static void VFCancelPanOverlay(void) {
     VFDragScrimFadeOut();
 }
 
-// 6.2.7: A prior delete's screenshot overlay can still be flying when the next
 // swipe starts. Drop those orphan exit overlays before the new card overlay is
 // captured, so an old card corner cannot stack on top of the freshly relaid-out card.
 static void VFDropOrphanExitOverlays(UIWindow *win) {

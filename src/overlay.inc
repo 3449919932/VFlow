@@ -1,3 +1,6 @@
+// VFlow 7.0 module: overlay.inc
+// 7.0.1 rewrite: generated from verified platform behavior with unified session layer.
+
 // VFlow 5.0 module: VFPan.inc
 // 职责：手势视觉层：窗口截图、卡片裁剪、圆角遮罩与拖拽浮层构造
 // 注意：本文件由 Tweak.x 按依赖顺序包含，只通过共享契约与其它层交互。
@@ -39,28 +42,6 @@ static UIImageView *VFCropImageView(UIImage *full, CGRect winRect, CGRect contai
     return iv;
 }
 
-// Re-render the cropped screenshot with transparent corners so the dragged card looks
-// like a real floating card instead of an opaque rectangle cut out of the wallpaper.
-static UIImage *VFRoundCornerImage(UIImage *img, CGFloat radius) {
-    if (!img || radius <= 0.3) return img;
-    CGSize sz = img.size;
-    if (sz.width < 1.0 || sz.height < 1.0) return img;
-    UIImage *out = nil;
-    @try {
-        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-        fmt.scale = img.scale;
-        fmt.opaque = NO;
-        UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
-        out = [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0.0, 0.0, sz.width, sz.height)
-                                                               cornerRadius:radius];
-            [path addClip];
-            [img drawInRect:CGRectMake(0.0, 0.0, sz.width, sz.height)];
-        }];
-    } @catch (NSException *e) { out = nil; }
-    return out ?: img;
-}
-
 // Visual corner radius of the card on screen, read from the real layer (scaled through
 // the container transform), with a sane fallback matching the configured radius.
 static CGFloat VFCardVisualCornerRadius(UIView *card, CGRect winRect) {
@@ -84,30 +65,76 @@ static CGFloat VFCardVisualCornerRadius(UIView *card, CGRect winRect) {
 }
 
 // The app-icon + name header sits ABOVE its card (header bottom == card top).
+static CGFloat VFHeaderFitScore(UIView *v, CGRect cr, UIWindow *win) {
+    if (!v || !win) return CGFLOAT_MAX;
+    NSString *cn = NSStringFromClass([v class]);
+    if (![cn containsString:@"ItemContainerHeaderView"]) return CGFLOAT_MAX;
+    CGRect r = [v convertRect:v.bounds toView:win];
+    if (r.size.width <= 4.0 || r.size.height <= 2.0) return CGFLOAT_MAX;
+    BOOL xOverlap = (r.origin.x < CGRectGetMaxX(cr)) && (CGRectGetMaxX(r) > cr.origin.x);
+    CGFloat gap = cr.origin.y - CGRectGetMaxY(r);
+    if (!xOverlap || gap <= -25.0 || gap >= 80.0) return CGFLOAT_MAX;
+    return fabs(r.origin.x - cr.origin.x) + fabs(gap);
+}
+
 static UIView *VFFindHeaderForCard(UIView *card, UIWindow *win) {
     if (!card || !win) return nil;
     CGRect cr = [card convertRect:card.bounds toView:win];
     UIView *best = nil;
     CGFloat bestScore = CGFLOAT_MAX;
+    // 避免每次删卡滑动都遍历整窗最多 1500 个视图。
+    UIView *anc = card.superview;
+    for (int up = 0; up < 4 && anc && !best; up++) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:anc];
+        int visited = 0;
+        while (stack.count > 0 && visited < 240) {
+            UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+            CGFloat sc = VFHeaderFitScore(v, cr, win);
+            if (sc < bestScore) { bestScore = sc; best = v; }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+        anc = anc.superview;
+    }
+    if (best) return best;
+    // 回退：极少数布局把 header 放在更远的兄弟/包装层，保留整窗扫描但只作为兜底。
     NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
     int visited = 0;
     while (stack.count > 0 && visited < 1500) {
         UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
-        NSString *cn = NSStringFromClass([v class]);
-        if ([cn containsString:@"ItemContainerHeaderView"]) {
-            CGRect r = [v convertRect:v.bounds toView:win];
-            if (r.size.width > 4.0 && r.size.height > 2.0) {
-                BOOL xOverlap = (r.origin.x < CGRectGetMaxX(cr)) && (CGRectGetMaxX(r) > cr.origin.x);
-                CGFloat gap = cr.origin.y - CGRectGetMaxY(r);
-                if (xOverlap && gap > -25.0 && gap < 80.0) {
-                    CGFloat score = fabs(r.origin.x - cr.origin.x) + fabs(gap);
-                    if (score < bestScore) { bestScore = score; best = v; }
-                }
-            }
-        }
+        CGFloat sc = VFHeaderFitScore(v, cr, win);
+        if (sc < bestScore) { bestScore = sc; best = v; }
         for (UIView *sub in v.subviews) [stack addObject:sub];
     }
     return best;
+}
+
+// 7.0.7 perf P0-3: 外层 Switcher ScrollView 缓存。
+// 原实现每次都从 window 根视图 BFS 最多 5000 个节点，而滚动/删卡/点击路径会反复调用。
+// 缓存只在 window 根视图一致且缓存视图仍挂在同一 window 时命中；以下情况立即失效并重新全树查找：
+//   - window/host 变化（viewWillAppear / viewDidAppear / 退场）
+//   - 任一缓存视图脱离当前 window
+//   - 上次查找结果为空（不缓存空结果，保证延迟创建的 scroll view 能被发现）
+static __weak UIView *gVFOuterScrollCacheRoot = nil;
+static NSHashTable *gVFOuterScrollCacheViews = nil;
+static BOOL gVFOuterScrollCacheValid = NO;
+
+static void VFInvalidateOuterScrollCache(void) {
+    gVFOuterScrollCacheValid = NO;
+    gVFOuterScrollCacheRoot = nil;
+    if (gVFOuterScrollCacheViews) [gVFOuterScrollCacheViews removeAllObjects];
+}
+
+static BOOL VFOuterScrollCacheMatchesRoot(UIView *root) {
+    if (!gVFOuterScrollCacheValid || !gVFOuterScrollCacheViews) return NO;
+    if (gVFOuterScrollCacheRoot != root) return NO;
+    NSArray *views = gVFOuterScrollCacheViews.allObjects;
+    if (views.count == 0) return NO;
+    for (UIView *v in views) {
+        if (![v isKindOfClass:[UIScrollView class]]) return NO;
+        if (v.window != root) return NO;
+        if (!v.superview) return NO;
+    }
+    return YES;
 }
 
 // Outer grid scroll views (FluidSwitcherTouchPassThroughScrollView / AppSwitcherScrollView)
@@ -115,6 +142,12 @@ static UIView *VFFindHeaderForCard(UIView *card, UIWindow *win) {
 static NSArray *VFFindOuterScrolls(UIView *anyView) {
     if (!anyView) return @[];
     UIView *start = anyView.window ?: anyView;
+    BOOL cacheable = (anyView.window != nil);
+    if (cacheable && VFOuterScrollCacheMatchesRoot(start)) {
+        NSArray *cached = gVFOuterScrollCacheViews.allObjects;
+        if (cached.count > 0) return cached;
+    }
+    if (cacheable) VFInvalidateOuterScrollCache();
     NSMutableArray *stack = [NSMutableArray arrayWithObject:start];
     NSMutableArray *out = [NSMutableArray array];
     int visited = 0;
@@ -129,6 +162,13 @@ static NSArray *VFFindOuterScrolls(UIView *anyView) {
         }
         for (UIView *sub in v.subviews) [stack addObject:sub];
     }
+    if (cacheable && out.count > 0) {
+        if (!gVFOuterScrollCacheViews) gVFOuterScrollCacheViews = [NSHashTable weakObjectsHashTable];
+        else [gVFOuterScrollCacheViews removeAllObjects];
+        for (UIView *v in out) [gVFOuterScrollCacheViews addObject:v];
+        gVFOuterScrollCacheRoot = start;
+        gVFOuterScrollCacheValid = YES;
+    }
     return out;
 }
 
@@ -141,6 +181,94 @@ static UIScrollView *VFFindOuterScroll(UIView *anyView) {
         if (h > bestH) { bestH = h; best = sv; }
     }
     return best;
+}
+
+// 7.1.0 perf P0-5: 优先只渲染目标 card 子树，避免每次拖拽/快甩都整窗 drawViewHierarchy。
+// 卡片可能处于 SpringBoard 的缩放/旋转变换下，因此通过 convertPoint 取得 card.bounds -> window
+// 的完整仿射变换，把卡片内容按屏幕上的实际位置/方向绘制进与卡片等大的位图；不改变后续圆角、
+// 阴影、透明度与动画路径。
+static BOOL VFCardHasBackdropOrBlur(UIView *card) {
+    if (!card) return NO;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:card];
+    int visited = 0;
+    Class effectClass = NSClassFromString(@"UIVisualEffectView");
+    while (stack.count > 0 && visited < 160) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
+        if (effectClass && [v isKindOfClass:effectClass]) return YES;
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn containsString:@"Backdrop"] || [cn containsString:@"BlurEffect"] ||
+            [cn containsString:@"Vibrancy"] || [cn containsString:@"VisualEffect"]) return YES;
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    return NO;
+}
+
+// 轻量空白/单色检测：私有快照层若在局部渲染路径下取不到像素，局部图会全透明或纯单色，
+// 此时返回 NO 并自动回退整窗截图，保证卡片不会变空白。
+static BOOL VFImageHasVisibleVariation(UIImage *img) {
+    if (!img || !img.CGImage) return NO;
+    enum { VF_SIDE = 12 };
+    uint8_t buf[VF_SIDE * VF_SIDE * 4];
+    memset(buf, 0, sizeof(buf));
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NO;
+    CGContextRef ctx = CGBitmapContextCreate(buf, VF_SIDE, VF_SIDE, 8, VF_SIDE * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NO;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, VF_SIDE, VF_SIDE), img.CGImage);
+    CGContextRelease(ctx);
+    uint8_t r0 = buf[0], g0 = buf[1], b0 = buf[2], a0 = buf[3];
+    int opaque = (a0 > 4) ? 1 : 0;
+    BOOL varied = NO;
+    for (int i = 1; i < VF_SIDE * VF_SIDE; i++) {
+        uint8_t r = buf[i * 4], g = buf[i * 4 + 1], b = buf[i * 4 + 2], a = buf[i * 4 + 3];
+        if (a > 4) opaque++;
+        if (abs((int)r - (int)r0) > 2 || abs((int)g - (int)g0) > 2 ||
+            abs((int)b - (int)b0) > 2 || abs((int)a - (int)a0) > 2) {
+            varied = YES;
+        }
+    }
+    return (opaque >= (VF_SIDE * VF_SIDE) / 4 && varied);
+}
+
+static UIImage *VFCaptureCardImageLocal(UIView *card, UIWindow *win, CGRect rect, CGFloat scale) {
+    if (!card || !win || !card.superview) return nil;
+    if (CGRectIsEmpty(rect) || rect.size.width < 4.0 || rect.size.height < 4.0) return nil;
+    if (scale < 1.0) scale = 1.0;
+    CGRect b = card.bounds;
+    if (CGRectIsEmpty(b) || b.size.width < 1.0 || b.size.height < 1.0) return nil;
+    CGPoint p0 = [card convertPoint:CGPointMake(CGRectGetMinX(b), CGRectGetMinY(b)) toView:win];
+    CGPoint p1 = [card convertPoint:CGPointMake(CGRectGetMinX(b) + 1.0, CGRectGetMinY(b)) toView:win];
+    CGPoint p2 = [card convertPoint:CGPointMake(CGRectGetMinX(b), CGRectGetMinY(b) + 1.0) toView:win];
+    CGAffineTransform t = CGAffineTransformMake(p1.x - p0.x, p1.y - p0.y,
+                                                p2.x - p0.x, p2.y - p0.y,
+                                                p0.x, p0.y);
+    CGFloat det = t.a * t.d - t.b * t.c;
+    if (!isfinite(det) || fabs(det) < 0.0001) return nil;
+    // 局部路径会跳过卡片本身之外的窗口合成（外发光/原生卡片阴影由 overlay 自己重绘）。
+    // 模糊/背景效果依赖 render server 合成，存在此类子视图时直接保留整窗路径。
+    if (VFCardHasBackdropOrBlur(card)) return nil;
+    UIImage *img = nil;
+    @try {
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = scale;
+        fmt.opaque = NO;
+        UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc]
+            initWithBounds:CGRectMake(0.0, 0.0, rect.size.width, rect.size.height) format:fmt];
+        img = [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            CGContextRef c = ctx.CGContext;
+            CGContextSaveGState(c);
+            CGContextTranslateCTM(c, -rect.origin.x, -rect.origin.y);
+            CGContextConcatCTM(c, t);
+            CGContextClipToRect(c, b);
+            [card drawViewHierarchyInRect:b afterScreenUpdates:NO];
+            CGContextRestoreGState(c);
+        }];
+    } @catch (__unused NSException *e) { img = nil; }
+    if (!img || !VFImageHasVisibleVariation(img)) return nil;
+    return img;
 }
 
 // Build the dragged card overlay: the card's own pixels, masked to its real rounded
@@ -162,7 +290,6 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
 
     CGFloat scale = win.screen ? win.screen.scale : [UIScreen mainScreen].scale;
     if (scale < 1.0) scale = 1.0;
-    // 6.2.7: a prior delete overlay must not reappear after the new overlay is
     // captured. Drop it before screenshot instead of hiding and restoring it.
     NSMutableArray *hiddenExits = nil;
     for (UIView *sv in win.subviews) {
@@ -171,7 +298,6 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
             [hiddenExits addObject:sv];
         }
     }
-    UIImage *full = VFCaptureWindowImage(win);
     for (UIView *sv in hiddenExits) {
         [sv.layer removeAllAnimations];
         sv.hidden = YES;
@@ -179,12 +305,21 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
         [sv removeFromSuperview];
         objc_setAssociatedObject(sv, "VFlowExitOverlay", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (!full || !full.CGImage) return nil;
-
-    UIImageView *cardView = VFCropImageView(full, rect, rect, scale);
+    UIImage *localImg = VFCaptureCardImageLocal(card, win, rect, scale);
+    UIImageView *cardView = nil;
+    if (localImg) {
+        cardView = [[UIImageView alloc] initWithImage:localImg];
+        cardView.frame = CGRectMake(0.0, 0.0, rect.size.width, rect.size.height);
+        cardView.userInteractionEnabled = NO;
+    } else {
+        UIImage *full = VFCaptureWindowImage(win);
+        if (!full || !full.CGImage) return nil;
+        cardView = VFCropImageView(full, rect, rect, scale);
+    }
     if (!cardView) return nil;
     CGFloat rad = VFCardVisualCornerRadius(card, rect);
-    cardView.image = VFRoundCornerImage(cardView.image, rad);
+    cardView.layer.cornerRadius = rad;
+    cardView.layer.masksToBounds = YES;
 
     UIView *container = [[UIView alloc] initWithFrame:rect];
     container.backgroundColor = [UIColor clearColor];
@@ -192,19 +327,17 @@ static UIView *VFCaptureCardOverlay(UIView *card, UIView **outHeader, CGRect *ou
     [container addSubview:cardView];
     if (rad > 0.3) {
         container.layer.shadowColor = [UIColor blackColor].CGColor;
-        container.layer.shadowOpacity = 0.32;
-        container.layer.shadowRadius = 12.0;
-        container.layer.shadowOffset = CGSizeMake(0.0, 6.0);
+        container.layer.shadowOpacity = 0.0;
+        container.layer.shadowRadius = 7.0;
+        container.layer.shadowOffset = CGSizeMake(0.0, 3.0);
         container.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:container.bounds cornerRadius:rad].CGPath;
     }
     if (outHeader) *outHeader = header;
     return container;
 }
 
-// 6.2.1: capsule drag overlay includes the app icon/name header above the card, so
 // the icon and card always move together as one floating piece. Header is rendered
 // on its own transparent background so no wallpaper patch travels with it.
-// 6.2.30: in landscape the header lives inside SpringBoard's orientation wrapper, so
 // its local bounds/axes are rotated relative to the window. A plain snapshotView keeps
 // that local orientation and forcing it into the window-space frame stretched the icon
 // into a thin horizontal smear. Render the layer with the actual header->window
@@ -273,7 +406,6 @@ static UIView *VFCapsuleCaptureOverlay(UIView *card, UIView **outHeader, CGRect 
             [hiddenExits addObject:sv];
         }
     }
-    UIImage *full = VFCaptureWindowImage(win);
     for (UIView *sv in hiddenExits) {
         [sv.layer removeAllAnimations];
         sv.hidden = YES;
@@ -281,12 +413,21 @@ static UIView *VFCapsuleCaptureOverlay(UIView *card, UIView **outHeader, CGRect 
         [sv removeFromSuperview];
         objc_setAssociatedObject(sv, "VFlowExitOverlay", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (!full || !full.CGImage) return nil;
-
-    UIImageView *cardView = VFCropImageView(full, cr, unionRect, scale);
+    UIImage *localImg = VFCaptureCardImageLocal(card, win, cr, scale);
+    UIImageView *cardView = nil;
+    if (localImg) {
+        cardView = [[UIImageView alloc] initWithImage:localImg];
+        cardView.frame = CGRectMake(0.0, 0.0, cr.size.width, cr.size.height);
+        cardView.userInteractionEnabled = NO;
+    } else {
+        UIImage *full = VFCaptureWindowImage(win);
+        if (!full || !full.CGImage) return nil;
+        cardView = VFCropImageView(full, cr, unionRect, scale);
+    }
     if (!cardView) return nil;
     CGFloat rad = VFCardVisualCornerRadius(card, cr);
-    cardView.image = VFRoundCornerImage(cardView.image, rad);
+    cardView.layer.cornerRadius = rad;
+    cardView.layer.masksToBounds = YES;
 
     UIView *container = [[UIView alloc] initWithFrame:unionRect];
     container.backgroundColor = [UIColor clearColor];
@@ -306,19 +447,19 @@ static UIView *VFCapsuleCaptureOverlay(UIView *card, UIView **outHeader, CGRect 
                                     cr.origin.y - unionRect.origin.y,
                                     cr.size.width, cr.size.height);
         container.layer.shadowColor = [UIColor blackColor].CGColor;
-        container.layer.shadowOpacity = 0.32f;
-        container.layer.shadowRadius = 12.0;
-        container.layer.shadowOffset = CGSizeMake(0.0, 6.0);
+        container.layer.shadowOpacity = 0.0f;
+        container.layer.shadowRadius = 7.0;
+        container.layer.shadowOffset = CGSizeMake(0.0, 3.0);
         container.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:relCard cornerRadius:rad].CGPath;
     }
     if (outHeader) *outHeader = header;
     return container;
 }
 
-// 6.3.27: 拖动删卡时的背景蒙层——随拖动进度从 0 渐变到轻微压暗，放在背景之上、
 // 卡片滚动层之下，不拦截触摸；不引入模糊/截图，避免额外 GPU 与残影风险。
 static __weak UIView *gVFDragScrim = nil;
 static NSInteger gVFDragScrimGen = 0;
+static BOOL gVFDragScrimOrdered = NO;
 
 static void VFDragScrimSetProgress(UIView *host, CGFloat progress) {
     if (!host) host = gVFHostView;
@@ -336,54 +477,60 @@ static void VFDragScrimSetProgress(UIView *host, CGFloat progress) {
         objc_setAssociatedObject(s, "VFlowDragScrim", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         gVFDragScrim = s;
     }
-    // 6.3.28: 每次拖动都校准层级——双排/时间线会由自定义背景同步把背景重新插到
-    // scroll 下方，之前只在首次创建时定位，导致蒙层被背景压住而完全看不见。
-    UIView *scrollAnchor = nil;
-    for (UIView *sub in host.subviews) {
-        if (sub == s || sub == gVFCapsuleBarScroll) continue;
-        NSString *cn = NSStringFromClass([sub class]);
-        if ([cn containsString:@"AppSwitcherScrollView"] ||
-            [cn containsString:@"FluidSwitcherTouchPassThroughScrollView"]) {
-            scrollAnchor = sub; break;
+    if (!gVFDragScrimOrdered) {
+        gVFDragScrimOrdered = YES;
+        UIView *scrollAnchor = nil;
+        for (UIView *sub in host.subviews) {
+            if (sub == s || sub == gVFCapsuleBarScroll) continue;
+            NSString *cn = NSStringFromClass([sub class]);
+            if ([cn containsString:@"AppSwitcherScrollView"] ||
+                [cn containsString:@"FluidSwitcherTouchPassThroughScrollView"]) {
+                scrollAnchor = sub; break;
+            }
+        }
+        BOOL needOrder = (s.superview != host);
+        if (!needOrder && scrollAnchor) {
+            NSArray *subs = host.subviews;
+            NSUInteger si = [subs indexOfObjectIdenticalTo:s];
+            NSUInteger ai = [subs indexOfObjectIdenticalTo:scrollAnchor];
+            if (si != NSNotFound && ai != NSNotFound && si + 1 != ai) needOrder = YES;
+        } else if (!needOrder && gVFCapsuleBg && gVFCapsuleBg.superview == host) {
+            NSArray *subs = host.subviews;
+            NSUInteger si = [subs indexOfObjectIdenticalTo:s];
+            NSUInteger bi = [subs indexOfObjectIdenticalTo:gVFCapsuleBg];
+            if (si != NSNotFound && bi != NSNotFound && si < bi) needOrder = YES;
+        }
+        if (needOrder) {
+            if (scrollAnchor) {
+                [host insertSubview:s belowSubview:scrollAnchor];
+            } else if (gVFCapsuleBg && gVFCapsuleBg.superview == host) {
+                [host insertSubview:s aboveSubview:gVFCapsuleBg];
+            } else if (s.superview != host) {
+                [host insertSubview:s atIndex:0];
+            }
         }
     }
-    BOOL needOrder = (s.superview != host);
-    if (!needOrder && scrollAnchor) {
-        NSArray *subs = host.subviews;
-        NSUInteger si = [subs indexOfObjectIdenticalTo:s];
-        NSUInteger ai = [subs indexOfObjectIdenticalTo:scrollAnchor];
-        if (si != NSNotFound && ai != NSNotFound && si + 1 != ai) needOrder = YES;
-    } else if (!needOrder && gVFCapsuleBg && gVFCapsuleBg.superview == host) {
-        NSArray *subs = host.subviews;
-        NSUInteger si = [subs indexOfObjectIdenticalTo:s];
-        NSUInteger bi = [subs indexOfObjectIdenticalTo:gVFCapsuleBg];
-        if (si != NSNotFound && bi != NSNotFound && si < bi) needOrder = YES;
-    }
-    if (needOrder) {
-        if (scrollAnchor) {
-            [host insertSubview:s belowSubview:scrollAnchor];
-        } else if (gVFCapsuleBg && gVFCapsuleBg.superview == host) {
-            [host insertSubview:s aboveSubview:gVFCapsuleBg];
-        } else if (s.superview != host) {
-            [host insertSubview:s atIndex:0];
-        }
-    }
-    s.frame = host.bounds;
+    if (s.superview != host) gVFDragScrimOrdered = NO;
+    if (!CGRectEqualToRect(s.frame, host.bounds)) s.frame = host.bounds;
     if (progress <= 0.001) {
+        gVFDragScrimOrdered = NO;
         gVFDragScrimGen++;
         [s.layer removeAllAnimations];
         s.alpha = 0.0;
         s.hidden = YES;
         return;
     }
+    CGFloat wantAlpha = 0.18 * progress;
+    if (!s.hidden && fabs(s.alpha - wantAlpha) < 0.0015) return;
     gVFDragScrimGen++;
     [s.layer removeAllAnimations];
     s.hidden = NO;
-    s.alpha = 0.18 * progress;
+    s.alpha = wantAlpha;
 }
 
 static void VFDragScrimFadeOut(void) {
     UIView *s = gVFDragScrim;
+    gVFDragScrimOrdered = NO;
     if (!s) return;
     gVFDragScrimGen++;
     NSInteger gen = gVFDragScrimGen;
@@ -393,7 +540,7 @@ static void VFDragScrimFadeOut(void) {
         s.hidden = YES;
         return;
     }
-    [UIView animateWithDuration:0.20 delay:0.0
+    [UIView animateWithDuration:0.18 delay:0.0
                         options:(UIViewAnimationOptionCurveEaseOut |
                                  UIViewAnimationOptionBeginFromCurrentState |
                                  UIViewAnimationOptionAllowUserInteraction)
@@ -407,6 +554,7 @@ static void VFDragScrimFadeOut(void) {
 
 static void VFDragScrimReset(void) {
     UIView *s = gVFDragScrim;
+    gVFDragScrimOrdered = NO;
     gVFDragScrimGen++;
     if (!s) return;
     [s.layer removeAllAnimations];
@@ -415,6 +563,11 @@ static void VFDragScrimReset(void) {
 }
 
 static void VFLoadPrefs(void) {
+    // 旧逻辑每次重载 switcher 都重读 plist，而 VFSavePrefs 是异步写盘，
+    // 可能读到旧文件并把刚切换的模式/停靠/最近使用顺序覆盖回去。
+    static BOOL loaded = NO;
+    if (loaded) return;
+    loaded = YES;
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kVFPrefsPath];
     if (![d isKindOfClass:[NSDictionary class]]) d = nil;
     gEnabled = YES;
@@ -423,7 +576,10 @@ static void VFLoadPrefs(void) {
     gShowClear = d[@"showClear"] ? [d[@"showClear"] boolValue] : YES;
     gShowCustomBg = d[@"customBg"] ? [d[@"customBg"] boolValue] : YES;
     gEnableLog = d[@"enableLog"] ? [d[@"enableLog"] boolValue] : NO;
-    gVFVibrationEnabled = d[@"vibration"] ? [d[@"vibration"] boolValue] : YES;
+    BOOL vib = d[@"vibration"] ? [d[@"vibration"] boolValue] : YES;
+    gVFVibrationEnabled = vib;
+    // 旧版本只有一个“震动 + 哒哒音”总开关：首次迁移时沿用旧值，之后可分别开关。
+    gVFSoundEnabled = d[@"sound"] ? [d[@"sound"] boolValue] : vib;
     NSInteger dock = d[@"capsuleDock"] ? [d[@"capsuleDock"] integerValue] : 0;
     if (dock < 0 || dock > 2) dock = 0;
     gVFCapsuleDock = dock;
@@ -436,9 +592,10 @@ static void VFLoadPrefs(void) {
     else if (gVFMode == VF_MODE_TIMELINE) gVFNativeScale = 0.420;
     else gVFNativeScale = 0.42;
     gVFAppLastUsed = [NSMutableDictionary dictionary];
-    VFDiagLogf(@"boot prefs mode=%ld showMemory=%d showCapsuleMemory=%d showClear=%d customBg=%d capsuleDock=%ld vibration=%d",
+    VFDiagLogf(@"boot prefs mode=%ld showMemory=%d showCapsuleMemory=%d showClear=%d customBg=%d capsuleDock=%ld vibration=%d sound=%d",
               (long)gVFMode, gShowMemory ? 1 : 0, gShowCapsuleMemory ? 1 : 0,
-              gShowClear ? 1 : 0, gShowCustomBg ? 1 : 0, (long)gVFCapsuleDock, gVFVibrationEnabled ? 1 : 0);
+              gShowClear ? 1 : 0, gShowCustomBg ? 1 : 0, (long)gVFCapsuleDock,
+              gVFVibrationEnabled ? 1 : 0, gVFSoundEnabled ? 1 : 0);
     id savedUsed = d[@"appLastUsed"];
     if ([savedUsed isKindOfClass:[NSDictionary class]]) {
         for (id k in (NSDictionary *)savedUsed) {
@@ -450,7 +607,6 @@ static void VFLoadPrefs(void) {
     }
 }
 
-// 6.3.45: 偏好写盘放到串行后台队列，主线程只构造不可变字典快照。
 static dispatch_queue_t VFPrefsWriteQueue(void) {
     static dispatch_queue_t q = nil;
     static dispatch_once_t once;
@@ -471,6 +627,7 @@ static void VFSavePrefs(void) {
                          @"showClear": @(gShowClear),
                          @"customBg": @(gShowCustomBg), @"enableLog": @(gEnableLog),
                          @"vibration": @(gVFVibrationEnabled),
+                         @"sound": @(gVFSoundEnabled),
                          @"mode": @(gVFMode), @"capsuleDock": @(gVFCapsuleDock),
                          @"appLastUsed": used ?: @{} };
     dispatch_async(VFPrefsWriteQueue(), ^{
@@ -494,7 +651,6 @@ static void VFStampAppLastUsed(NSString *bid, NSDate *when) {
 }
 
 static NSString *VFMemoryString(void) {
-    // 6.3.40: 总内存/主机端口/页大小只取一次，结果缓存 0.8s，避免布局期间高频 syscall 与端口引用累积。
     static uint64_t totalMem = 0;
     static vm_size_t pageSize = 0;
     static double lastAt = 0.0;
@@ -532,10 +688,22 @@ static NSString *VFMemoryString(void) {
     return lastText;
 }
 
+static SEL VFRecentAppLayoutsSelector(void) {
+    static SEL sel = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"recentAppLayouts"); });
+    return sel;
+}
+
 static id VFCoordinator(void) {
-    Class cls = NSClassFromString(@"SBMainSwitcherControllerCoordinator");
-    SEL sel = NSSelectorFromString(@"sharedInstance");
-    if (!cls || ![cls respondsToSelector:sel]) return nil;
+    static Class cls = Nil;
+    static SEL sel = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cls = NSClassFromString(@"SBMainSwitcherControllerCoordinator");
+        sel = NSSelectorFromString(@"sharedInstance");
+    });
+    if (!cls || !sel || ![cls respondsToSelector:sel]) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(cls, sel);
 }
 
@@ -547,12 +715,19 @@ static BOOL VFAuthSwitcherVisible(UIView *host) {
     BOOL responded = NO;
     BOOL visible = NO;
     if (coord) {
-        // 6.4.8: 恢复兼容选择器 OR 判定。不同 iOS 过渡阶段各私有查询口径不同，
-        // 6.4.7 改成只取第一个 responder 后，慢速上滑会出现 switcher 已可见但 auth=0，导致控件组不揭示。
-        NSArray *sels = @[@"isAnySwitcherVisible", @"isAppSwitcherVisible", @"isMainSwitcherVisible",
-                          @"switcherIsVisible", @"isSwitcherVisible", @"switcherVisible"];
-        for (NSString *sn in sels) {
-            SEL sel = NSSelectorFromString(sn);
+        static SEL sels[8];
+        static int nsel = 0;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSArray *names = @[@"isAnySwitcherVisible", @"isAppSwitcherVisible", @"isMainSwitcherVisible",
+                               @"switcherIsVisible", @"isSwitcherVisible", @"switcherVisible"];
+            for (NSString *sn in names) {
+                SEL sel = NSSelectorFromString(sn);
+                if (sel && nsel < 8) sels[nsel++] = sel;
+            }
+        });
+        for (int i = 0; i < nsel; i++) {
+            SEL sel = sels[i];
             if ([coord respondsToSelector:sel]) {
                 responded = YES;
                 BOOL v = ((BOOL (*)(id, SEL))objc_msgSend)(coord, sel);

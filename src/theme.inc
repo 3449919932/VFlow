@@ -1,3 +1,6 @@
+// VFlow 7.0 module: theme.inc
+// 7.0.1 rewrite: generated from verified platform behavior with unified session layer.
+
 // VFlow 6.3.29: 自适应明暗主题
 // 职责：按背景分区亮度（上/下/左/右/整体）决定图标与文字使用浅色还是深色；
 // 只在进入后台、切换背景/模式/横竖屏时计算并缓存，不在拖动动画每帧采样。
@@ -16,18 +19,18 @@ typedef NS_ENUM(NSInteger, VFThemeRegion) {
 static BOOL gVFThemeValid = NO;
 static BOOL gVFThemeLight[VFThCount] = { NO, NO, NO, NO, NO };
 static NSString *gVFThemeKey = nil;
-static NSString *gVFThemeBgRevCache = nil;
-static UIImage *gVFThemeBgImgCache = nil;
 static NSString *gVFThemeBgRevCached = nil;
 
 static void VFThemeInvalidateBgRev(void) {
     gVFThemeBgRevCached = nil;
-    gVFThemeBgRevCache = nil;
-    gVFThemeBgImgCache = nil;
+    VFCapsuleInvalidateBgCache();
 }
 
 // 每次离开后台会话后失效一次主题判定，下次呼出重新取样当前壁纸/背景，避免用户换壁纸后沿用旧明暗结果。
 static void VFThemeInvalidateForNewSession(void) {
+    // 跨后台会话复用缓存，避免每次呼出都重新解码整张背景图并做 CoreGraphics 亮度采样。
+    // 系统背景仍按会话失效，以便换壁纸后重新取样。
+    if (gShowCustomBg && gVFThemeValid) return;
     gVFThemeValid = NO;
     gVFThemeKey = nil;
 }
@@ -104,12 +107,11 @@ static NSString *VFThemeCustomBgRev(void) {
 
 static UIImage *VFThemeCustomBgImage(NSString *rev) {
     if (!rev.length || [rev isEqualToString:@"none"]) return nil;
-    NSString *p = [[rev componentsSeparatedByString:@"|"] firstObject];
-    if (gVFThemeBgImgCache && gVFThemeBgRevCache && [gVFThemeBgRevCache isEqualToString:rev])
-        return gVFThemeBgImgCache;
-    UIImage *img = p.length ? [UIImage imageWithContentsOfFile:p] : nil;
-    gVFThemeBgRevCache = rev;
-    gVFThemeBgImgCache = img;
+    UIImage *img = VFCapsuleLoadBg();
+    if (!img) {
+        NSString *p = [[rev componentsSeparatedByString:@"|"] firstObject];
+        if (p.length) img = [UIImage imageWithContentsOfFile:p];
+    }
     return img;
 }
 
@@ -176,6 +178,33 @@ static BOOL VFThemeSampleUIImage(UIImage *img, NSArray *exclude, CGFloat out[VFT
     }
     return YES;
 }
+
+// 7.1.4 perf P0-7: 系统背景主题采样缓存。
+// 关闭自定义背景时，每次新后台会话都会失效主题并重新整窗 drawViewHierarchy + BFS 900。
+// 优先用 SpringBoard 常见壁纸缓存文件的大小/修改时间作为壁纸版本；版本、尺寸/方向/模式都没变时
+// 复用上次系统采样结果。找不到可监测的壁纸文件时返回 nil，完全回退原来的每会话重新采样，
+// 保证换壁纸/未知系统路径下主题适配不退化。
+static NSString *VFThemeSystemWallpaperRev(void) {
+    NSArray *paths = @[@"/var/mobile/Library/SpringBoard/HomeBackground.jpg",
+                       @"/var/mobile/Library/SpringBoard/HomeBackground.png",
+                       @"/var/mobile/Library/SpringBoard/HomeBackgroundImage.jpg",
+                       @"/var/mobile/Library/SpringBoard/HomeBackgroundImage.png",
+                       @"/var/mobile/Library/SpringBoard/Wallpaper/HomeBackground.jpg",
+                       @"/var/mobile/Library/SpringBoard/Wallpaper/HomeBackground.png"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *p in paths) {
+        NSDictionary *a = [fm attributesOfItemAtPath:p error:nil];
+        if (![a isKindOfClass:[NSDictionary class]]) continue;
+        double size = [a[NSFileSize] doubleValue];
+        double mt = [a[NSFileModificationDate] timeIntervalSince1970];
+        return [NSString stringWithFormat:@"%@|%.0f|%.0f", p, size, mt];
+    }
+    return nil;
+}
+
+static BOOL gVFSystemSampleValid = NO;
+static NSString *gVFSystemSampleKey = nil;
+static CGFloat gVFSystemSampleLum[VFThCount] = { 0.2, 0.2, 0.2, 0.2, 0.2 };
 
 static BOOL VFThemeSampleSystem(UIView *host, CGFloat out[VFThCount]) {
     UIWindow *w = host.window;
@@ -383,6 +412,68 @@ static void VFThemeApply(UIView *host) {
     VFThemeApplyPanel(host);
 }
 
+// 7.1.2 perf P0-8: 主题应用幂等签名。
+// 主题 key 相同但控件布局/控件集合变化（例如胶囊图标栏重建、设置面板重建、横竖屏后控件换位）
+// 时签名会变化并重新执行 VFThemeApply；只有 key + 控件集合/位置都完全一致时才跳过重复遍历与颜色比较。
+static __weak UIView *gVFThemeAppliedHost = nil;
+static NSString *gVFThemeAppliedKey = nil;
+static uint64_t gVFThemeAppliedSig = 0;
+static BOOL gVFThemeAppliedValid = NO;
+
+static uint64_t VFThemeSigMix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static uint64_t VFThemeSigView(uint64_t h, UIView *v) {
+    if (!v) return VFThemeSigMix(h, 0);
+    h = VFThemeSigMix(h, (uint64_t)(uintptr_t)v);
+    h = VFThemeSigMix(h, (uint64_t)llround(v.frame.origin.x * 10.0));
+    h = VFThemeSigMix(h, (uint64_t)llround(v.frame.origin.y * 10.0));
+    h = VFThemeSigMix(h, (uint64_t)llround(v.frame.size.width * 10.0));
+    h = VFThemeSigMix(h, (uint64_t)llround(v.frame.size.height * 10.0));
+    h = VFThemeSigMix(h, (uint64_t)(v.hidden ? 1 : 0));
+    return h;
+}
+
+static uint64_t VFThemeAppliedSignature(UIView *host, NSString *key) {
+    uint64_t h = 1469598103934665603ULL;
+    h = VFThemeSigMix(h, (uint64_t)(uintptr_t)host);
+    h = VFThemeSigMix(h, (uint64_t)(key ? key.hash : 0));
+    CGRect hb = host.bounds;
+    h = VFThemeSigMix(h, (uint64_t)llround(hb.size.width * 10.0));
+    h = VFThemeSigMix(h, (uint64_t)llround(hb.size.height * 10.0));
+    h = VFThemeSigView(h, gVFClearButton);
+    h = VFThemeSigView(h, gVFCapsuleClearButton);
+    h = VFThemeSigView(h, gVFMemoryLabel);
+    h = VFThemeSigView(h, gVFGearButton);
+    h = VFThemeSigView(h, gVFCapsuleSideToggle);
+    h = VFThemeSigView(h, gVFCapsuleMemoryLabel);
+    h = VFThemeSigView(h, gVFCapsuleHint);
+    h = VFThemeSigView(h, gVFCapsuleArrow);
+    h = VFThemeSigView(h, gVFToastLabel);
+    h = VFThemeSigMix(h, (uint64_t)(gVFSettingsView ? gVFSettingsView.subviews.count : 0));
+    h = VFThemeSigView(h, gVFSettingsView);
+    h = VFThemeSigMix(h, (uint64_t)gVFTimelineLabels.count);
+    if (gVFTimelineLabels.count > 0) {
+        h = VFThemeSigView(h, gVFTimelineLabels.firstObject);
+        h = VFThemeSigView(h, gVFTimelineLabels.lastObject);
+    }
+    h = VFThemeSigMix(h, (uint64_t)gVFTimelineAxisSegments.count);
+    if (gVFTimelineAxisSegments.count > 0) {
+        h = VFThemeSigView(h, gVFTimelineAxisSegments.firstObject);
+        h = VFThemeSigView(h, gVFTimelineAxisSegments.lastObject);
+    }
+    h = VFThemeSigView(h, gVFCapsuleBarScroll);
+    if (gVFCapsuleBarScroll) {
+        h = VFThemeSigMix(h, (uint64_t)gVFCapsuleBarScroll.subviews.count);
+        for (UIView *sub in gVFCapsuleBarScroll.subviews) {
+            h = VFThemeSigMix(h, (uint64_t)(uintptr_t)sub);
+        }
+    }
+    return h;
+}
+
 static void VFAdaptiveThemeUpdate(UIView *host, BOOL force) {
     if (!host) host = gVFHostView;
     if (!host) return;
@@ -393,7 +484,16 @@ static void VFAdaptiveThemeUpdate(UIView *host, BOOL force) {
                      (long)gVFMode, W, H, (int)gShowCustomBg, (long)gVFCapsuleDock,
                      gShowCustomBg ? bgRev : @"sys"];
     if (!force && gVFThemeValid && gVFThemeKey && [gVFThemeKey isEqualToString:key]) {
+        if (gVFThemeAppliedValid && gVFThemeAppliedHost == host &&
+            gVFThemeAppliedKey && [gVFThemeAppliedKey isEqualToString:key]) {
+            uint64_t sig = VFThemeAppliedSignature(host, key);
+            if (sig == gVFThemeAppliedSig) return;
+        }
         VFThemeApply(host);
+        gVFThemeAppliedHost = host;
+        gVFThemeAppliedKey = [key copy];
+        gVFThemeAppliedSig = VFThemeAppliedSignature(host, key);
+        gVFThemeAppliedValid = YES;
         return;
     }
     CGFloat lum[VFThCount] = { 0.2, 0.2, 0.2, 0.2, 0.2 };
@@ -404,7 +504,23 @@ static void VFAdaptiveThemeUpdate(UIView *host, BOOL force) {
         if (img) ok = VFThemeSampleUIImage(img, nil, lum, host.bounds.size);
         if (ok) usedCustom = YES;
     }
-    if (!ok) ok = VFThemeSampleSystem(host, lum);
+    if (!ok) {
+        NSString *sysRev = VFThemeSystemWallpaperRev();
+        NSString *sysKey = sysRev ? [NSString stringWithFormat:@"%@|%.0fx%.0f|%ld",
+                                     sysRev, W, H, (long)gVFMode] : nil;
+        if (sysKey && gVFSystemSampleValid && gVFSystemSampleKey &&
+            [gVFSystemSampleKey isEqualToString:sysKey]) {
+            for (int r = 0; r < VFThCount; r++) lum[r] = gVFSystemSampleLum[r];
+            ok = YES;
+        } else {
+            ok = VFThemeSampleSystem(host, lum);
+            if (ok && sysKey) {
+                for (int r = 0; r < VFThCount; r++) gVFSystemSampleLum[r] = lum[r];
+                gVFSystemSampleKey = [sysKey copy];
+                gVFSystemSampleValid = YES;
+            }
+        }
+    }
     if (!ok) {
         for (int r = 0; r < VFThCount; r++) lum[r] = 0.2;
     }
@@ -417,6 +533,10 @@ static void VFAdaptiveThemeUpdate(UIView *host, BOOL force) {
     gVFThemeKey = [key copy];
     VFThemeBuildPalette();
     VFThemeApply(host);
+    gVFThemeAppliedHost = host;
+    gVFThemeAppliedKey = [key copy];
+    gVFThemeAppliedSig = VFThemeAppliedSignature(host, key);
+    gVFThemeAppliedValid = YES;
     VFDiagLogf(@"THEME src=%@ lum=(%.2f,%.2f,%.2f,%.2f,%.2f) light=(%d,%d,%d,%d,%d)",
               usedCustom ? @"custom" : @"system",
               lum[0], lum[1], lum[2], lum[3], lum[4],

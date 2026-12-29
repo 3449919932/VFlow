@@ -6,18 +6,18 @@ python3 - <<'PY'
 import re, glob, sys, collections
 from pathlib import Path
 
-files = ['Tweak.x'] + sorted(glob.glob('*.inc'))
+files = ['Tweak.x'] + sorted(glob.glob('src/*.inc'))
 errors, warnings = [], []
 
 # 1) 版本号必须一致
-common = Path('VFCommon.inc').read_text()
+common = Path('src/core.inc').read_text()
 control = Path('control').read_text()
 vm = re.search(r'kVFFlowVersion\s*=\s*@"([^"]+)"', common)
 cv = re.search(r'^Version:\s*(\S+)', control, re.M)
 if not vm or not cv:
-    errors.append('无法读取版本号：检查 VFCommon.inc 与 control')
+    errors.append('无法读取版本号：检查 src/core.inc 与 control')
 elif vm.group(1) != cv.group(1):
-    errors.append(f'版本号不一致：VFCommon.inc={vm.group(1)} control={cv.group(1)}')
+    errors.append(f'版本号不一致：core.inc={vm.group(1)} control={cv.group(1)}')
 
 # 2) 单文件行数上限（硬上限 1300，超过 1150 提示拆热点文件）
 MAX_FAIL, WARN_AT = 1300, 1150

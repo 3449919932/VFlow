@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../VFState.inc"
+#include "state_machine.inc"
 
 static VFVisState fresh(void) {
     VFVisState s;

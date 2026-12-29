@@ -23,18 +23,18 @@
 //  约定：修改某层时优先改该层文件；跨层只调用 VFCommon.inc 里已有的函数契约，
 //  不要绕过 HUD 层直接改 gShowClear / gShowMemory 或 gVFClearButton 显隐。
 //
-#include "VFCommon.inc"
-#include "VFHaptic.inc"
-#include "VFPan.inc"
-#include "VFTheme.inc"
-#include "VFGeometry.inc"
-#include "VFCard.inc"
-#include "VFGestures.inc"
-#include "VFHUD.inc"
-#include "VFVisibility.inc"
-#include "VFModifiers.inc"
-#include "VFCapsule.inc"
-#include "VFCapsuleSide.inc"
+#include "src/core.inc"
+#include "src/haptic.inc"
+#include "src/overlay.inc"
+#include "src/theme.inc"
+#include "src/geometry.inc"
+#include "src/card.inc"
+#include "src/gesture.inc"
+#include "src/hud.inc"
+#include "src/session.inc"
+#include "src/switcher.inc"
+#include "src/capsule.inc"
+#include "src/capsule_side.inc"
 
 // ======================= Hooks 装配层 =======================
 #pragma mark - Hooks (enable the native iPad-style grid switcher on iPhone)
@@ -93,7 +93,7 @@
 // so the deck still scrolls while cards no longer lift / up-swipe-kill.
 %hook SBSwitcherModifier
 - (id)handleSwipeToKillEvent:(id)event {
-    if (gEnabled && !gVFExiting) {
+    if (gEnabled) {
         return nil;
     }
     return %orig;
@@ -106,7 +106,7 @@
 // vertical scroll (handleScrollEvent:) stays untouched.
 %hook SBGridSwitcherModifier
 - (id)handleSwipeToKillEvent:(id)event {
-    if (gEnabled && !gVFExiting) {
+    if (gEnabled) {
         return nil;
     }
     return %orig;
@@ -120,7 +120,7 @@
 // Return nil here so the card stays put; the outer vertical scroll is untouched.
 %hook SBSwipeToKillSwitcherModifier
 - (id)handleSwipeToKillEvent:(id)event {
-    if (gEnabled && !gVFExiting) {
+    if (gEnabled) {
         return nil;
     }
     return %orig;
@@ -347,34 +347,34 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 // screen (no content overflow, no bounce, no paging, offset always zero).
 
 - (void)setContentSize:(CGSize)contentSize {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) {
+    if (gEnabled && VFIsSwitcherScroll(self)) {
         contentSize = VFGridContentSize();
     }
     %orig(contentSize);
 }
 
 - (void)setContentOffset:(CGPoint)contentOffset {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) contentOffset.x = 0.0;
+    if (gEnabled && VFIsSwitcherScroll(self)) contentOffset.x = 0.0;
     %orig(contentOffset);
 }
 
 - (void)setContentOffset:(CGPoint)contentOffset animated:(BOOL)animated {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) contentOffset.x = 0.0;
+    if (gEnabled && VFIsSwitcherScroll(self)) contentOffset.x = 0.0;
     %orig(contentOffset, animated);
 }
 
 - (void)setPagingEnabled:(BOOL)pagingEnabled {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) pagingEnabled = NO;
+    if (gEnabled && VFIsSwitcherScroll(self)) pagingEnabled = NO;
     %orig(pagingEnabled);
 }
 
 - (void)setAlwaysBounceHorizontal:(BOOL)b {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) b = NO;
+    if (gEnabled && VFIsSwitcherScroll(self)) b = NO;
     %orig(b);
 }
 
 - (void)setAlwaysBounceVertical:(BOOL)b {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) b = YES;
+    if (gEnabled && VFIsSwitcherScroll(self)) b = YES;
     %orig(b);
 }
 
@@ -384,23 +384,34 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
     if (isSV && gVFClearOwnScrollWrite == 0) {
         if ((int)sysArg != gVFClearLastSystemScrollEnabled) {
             gVFClearLastSystemScrollEnabled = (int)sysArg;
-            if (sysArg) VFVisDispatch(VFEvtScrollEnabledYes, 0, @"system-scroll YES");
-            else VFVisDispatch(VFEvtScrollEnabledNo, 0, @"system-scroll NO");
+            if (sysArg) {
+                // 桌面误触发修复：HOME-ARM 后退出应用到桌面时，桌面/UIScrollView 的
+                // setScrollEnabled:YES 会在 Armed 阶段到来。此时系统后台并未可见，不能
+                // 直接 Open 并在桌面图标回收动画中挂载 VFlow 背景/控件。仅保留非 Armed
+                // 原逻辑，以及系统权威可见时的 Armed→Open。
+                BOOL allowOpen = YES;
+                if (gVFVisState.phase == VFPhaseArmed) {
+                    allowOpen = (gVFHostView && VFAuthSwitcherVisible(gVFHostView));
+                    if (!allowOpen && VFDiagActive())
+                        VFDiagLogf(@"system-scroll YES ignored armed auth=0");
+                }
+                if (allowOpen) VFVisDispatch(VFEvtScrollEnabledYes, 0, @"system-scroll YES");
+            } else if (VF7AllowSystemHideSignal()) VFVisDispatch(VFEvtScrollEnabledNo, 0, @"system-scroll NO");
         }
         // 外部系统写入仍保持 VFlow 的滚动约束；内部冻结/恢复写入走 own-write 通道，必须原样透传。
-        if (!gVFExiting) enabled = YES;
+        enabled = YES;
     }
     %orig(enabled);
 }
 
 - (void)setContentInset:(UIEdgeInsets)inset {
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) inset = UIEdgeInsetsZero;
+    if (gEnabled && VFIsSwitcherScroll(self)) inset = UIEdgeInsetsZero;
     %orig(inset);
 }
 
 - (void)layoutSubviews {
     %orig;
-    if (gEnabled && !gVFExiting && VFIsSwitcherScroll(self)) {
+    if (gEnabled && VFIsSwitcherScroll(self)) {
         if (self.pagingEnabled) self.pagingEnabled = NO;
         if (!self.alwaysBounceVertical) self.alwaysBounceVertical = YES;
         if (!VFPanScrollIsFrozen(self) && self.scrollEnabled != YES) VFClearOwnSetScrollEnabled(self, YES);
@@ -423,7 +434,7 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 // Card containers stay inert to SpringBoard's own gestures (no lift / reorder); the only
 // pan they accept is VFlow's horizontal swipe-to-delete. Native tap recognizers inside
 // the switcher are disabled as well so our tap recognizer is the single tap authority.
-#include "VFCardLock.inc"
+#include "src/cardlock.inc"
 
 %hook UIGestureRecognizer
 // Keep the recognizers we neutralized from being silently re-enabled mid-scroll.
@@ -433,7 +444,7 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
         UIScrollView *sv = (UIScrollView *)gv;
         if (self == sv.panGestureRecognizer && VFIsSwitcherScrollView(sv)) { %orig(enabled); return; }
     }
-    if (enabled && gEnabled && !gVFExiting &&
+    if (enabled && gEnabled &&
         objc_getAssociatedObject(self, "VFlowBlocked")) {
         enabled = NO;
     }
@@ -468,7 +479,7 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 
 - (void)setAppLayout:(id)appLayout {
     %orig(appLayout);
-    if (gEnabled && !gVFExiting) VFBlockCardDirectRecognizers((UIView *)self);
+    if (gEnabled) VFBlockCardDirectRecognizers((UIView *)self);
 }
 
 %end
@@ -480,24 +491,24 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 
 - (void)didMoveToWindow {
     %orig;
-    if (gEnabled && !gVFExiting && ((UIView *)self).window) VFLockSingleCard((UIView *)self);
+    if (gEnabled && ((UIView *)self).window) VFLockSingleCard((UIView *)self);
 }
 
 - (void)didMoveToSuperview {
     %orig;
-    if (gEnabled && !gVFExiting && ((UIView *)self).superview) VFLockSingleCard((UIView *)self);
+    if (gEnabled && ((UIView *)self).superview) VFLockSingleCard((UIView *)self);
 }
 
 - (void)layoutSubviews {
     %orig;
     UIView *selfView = (UIView *)self;
-    if (gEnabled && !gVFExiting && !objc_getAssociatedObject(self, "VFlowCardLocked")) VFLockSingleCard(selfView);
-    if (gEnabled && !gVFExiting) VFBlockCardDirectRecognizers(selfView);
+    if (gEnabled && !objc_getAssociatedObject(self, "VFlowCardLocked")) VFLockSingleCard(selfView);
+    if (gEnabled) VFBlockCardDirectRecognizers(selfView);
 }
 
 - (void)prepareForReuse {
     %orig;
-    if (gEnabled && !gVFExiting) VFBlockCardDirectRecognizers((UIView *)self);
+    if (gEnabled) VFBlockCardDirectRecognizers((UIView *)self);
 }
 
 - (void)setAlpha:(CGFloat)alpha {
@@ -514,7 +525,7 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 
 - (void)didMoveToWindow {
     %orig;
-    if (gEnabled && !gVFExiting) VFBlockCardDirectRecognizers((UIView *)self);
+    if (gEnabled) VFBlockCardDirectRecognizers((UIView *)self);
 }
 
 - (void)setAlpha:(CGFloat)alpha {
@@ -541,13 +552,13 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
     if (!gEnabled) return;
     UIView *sv = (UIView *)self;
     if (!sv.window) {
-        VFHideHUD();
+        // 7.0: 滚动容器短暂离窗不等于后台会话结束；隐藏交给 VC 生命周期/显式 dismiss。
         return;
     }
     gVFClearAnchorWeak = sv.superview;
     UIView *root = gVFHostView;
     if (!root) return;
-    if (gVFExiting || gVFClearDismissed || gClearing) return;
+    if (gVFClearDismissed || gClearing) return;
     UIView *host = VFClearAnchorView(root);
     if (gVFGearButton && host && gVFGearButton.superview == host) {
         VFLayoutHUD(root);
@@ -568,23 +579,63 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
     else if ([vc respondsToSelector:NSSelectorFromString(@"isMainSwitcherVisible")])
         vis = ((BOOL (*)(id, SEL))objc_msgSend)(vc, NSSelectorFromString(@"isMainSwitcherVisible"));
     if (vis) VFVisDispatch(VFEvtLayoutVisible, 0, @"layout-state YES");
-    else VFVisDispatch(VFEvtLayoutHidden, 0, @"layout-state NO");
+    else if (VF7AllowSystemHideSignal()) VFVisDispatch(VFEvtLayoutHidden, 0, @"layout-state NO");
 }
 
 - (void)_configureRequest:(id)arg1 forSwitcherTransitionRequest:(id)arg2 withEventLabel:(id)arg3 {
+    // 7.0: 删卡/刷新布局也会走 transition request；这里不再隐藏控件，避免划着划着控件消失。
     %orig;
-    if (gEnabled) {
-                VFClearHideForLeave();
-    }
 }
 
 - (void)switcherContentController:(id)contentController layoutStateTransitionDidEndWithTransitionContext:(id)context {
     %orig;
-    if (!gEnabled || gVFExiting || gClearing) return;
+    if (!gEnabled || gClearing) return;
     VFTransitionEndSync(gVFHostView);
 }
 
 %end
+
+// 7.1.1 perf P0-2: one serial appear-sync chain instead of six independent delayed
+// blocks. Absolute check times stay identical (0.05/0.12/0.22/0.40/0.60/1.00s);
+// every step keeps the original host/session/mode/window guards. VFRecoverAttempt's
+// 16 x 0.12s bounded retry chain and the 0.25s card-lock check are unchanged.
+static const double kVFAppearSyncTimes[] = {0.05, 0.12, 0.22, 0.40, 0.60, 1.00};
+
+static BOOL VFAppearSyncAlreadyStable(UIView *hv) {
+    if (!hv || !hv.window || hv.hidden || hv.alpha < 0.05) return NO;
+    if (gClearing || gVFClearDismissed || !gVFClearPresented) return NO;
+    if (gVFVisState.phase != VFPhaseOpen) return NO;
+    if (!VFClearSwitcherOnScreen(hv)) return NO;
+    if (gVFMode == VF_MODE_CAPSULE) {
+        if (!gVFCapsuleVisible || !gVFCapsuleChromeShown) return NO;
+    } else if (!gVFHUDRevealed) {
+        return NO;
+    }
+    if (VF7ControlsNeedRepair(hv)) return NO;
+    if (!VFBackgroundIsConsistent(hv)) return NO;
+    return YES;
+}
+
+static void VFScheduleAppearSyncStep(UIView *host, uint32_t sess, NSInteger mode,
+                                     NSUInteger idx, NSInteger gen, dispatch_time_t startTime) {
+    if (idx >= sizeof(kVFAppearSyncTimes) / sizeof(kVFAppearSyncTimes[0])) return;
+    __weak UIView *wh = host;
+    double t = kVFAppearSyncTimes[idx];
+    dispatch_after(dispatch_time(startTime, (int64_t)(t * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gen != gVFAppearSyncGen) return;
+        UIView *hv = wh;
+        if (!VF7SessionValidForMode(sess, hv, mode)) return;
+        if (!gClearing) {
+            // Stable open session: all controls/background are already verified healthy,
+            // so skip the 1600-node card BFS, HUD layout and theme work for this check.
+            if (!VFAppearSyncAlreadyStable(hv)) {
+                VFClearSyncVisibility(hv, @"appear");
+            }
+        }
+        VFScheduleAppearSyncStep(hv, sess, mode, idx + 1, gen, startTime);
+    });
+}
 
 %hook SBFluidSwitcherViewController
 
@@ -612,13 +663,26 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 
 - (void)viewWillAppear:(BOOL)animated {
     if (gEnabled) {
-        if (self.view.hidden) self.view.hidden = NO;
+        // 7.1.9: 退出应用到主屏幕时 SpringBoard 也会调用 switcher 的 viewWillAppear
+        // （日志 APPEAR will auth=0 phase=hidden/closing）。此时若强行 hidden=NO，会把
+        // host 内残留的 SBReusableSnapshotItemContainer 卡片露在桌面图标上并拦截触摸。
+        // 仅在系统权威确认 switcher 可见，或 VFlow 已处于呼出/展示会话时才解隐藏。
+        BOOL authNow = VFAuthSwitcherVisible(self.view);
+        BOOL vflowShowing = VFStatePresented(&gVFVisState) ||
+                            gVFVisState.phase == VFPhaseOpening ||
+                            gVFVisState.phase == VFPhaseOpen;
+        if (authNow || vflowShowing) {
+            if (self.view.hidden) self.view.hidden = NO;
+            if (gVFHostView) gVFHostView.hidden = NO;
+        }
         if (!CGAffineTransformIsIdentity(self.view.transform)) self.view.transform = CGAffineTransformIdentity;
-        if (gVFHostView) { gVFHostView.hidden = NO; if (!CGAffineTransformIsIdentity(gVFHostView.transform)) gVFHostView.transform = CGAffineTransformIdentity; }
+        if (gVFHostView && !CGAffineTransformIsIdentity(gVFHostView.transform)) gVFHostView.transform = CGAffineTransformIdentity;
         UIWindow *vw = self.view.window;
         if (vw && !CGAffineTransformIsIdentity(vw.transform)) vw.transform = CGAffineTransformIdentity;
     }
     if (gEnabled) {
+        VFInvalidateOuterScrollCache();
+        gVFAppearSyncGen++;
         BOOL keepShowing = (gVFHostView == self.view &&
                             (gVFCapsuleVisible || gVFHUDRevealed));
         gVFHostView = self.view;
@@ -649,6 +713,7 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
     %orig;
     if (!gEnabled) return;
         gVFHostView = self.view;
+    VFInvalidateOuterScrollCache();
     VFCaptureSafeTopInset(self.view);
     NSUInteger rc = VFRecentAppCount();
     if (rc > 0) gVFCachedCount = rc;
@@ -664,24 +729,17 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
     // coordinator only reports visible after the open gesture settles; a few
     // one-shot checks (no repeating timer) cover that settle window.
     // 6.3.41: 增加前段密一点的一次性检查，让主屏幕呼出时 HUD/控件/背景跟上卡片出现节奏。
-    __weak UIView *wcr = self.view;
     uint32_t appearSession = gVFVisState.session;
-    NSArray *delays = @[@0.05, @0.12, @0.22, @0.4, @0.6, @1.0];
-    for (NSNumber *dn in delays) {
-        double dsec = dn.doubleValue;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dsec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UIView *hv = wcr;
-            if (!hv || hv != gVFHostView || !gEnabled) return;
-            if (gVFVisState.session != appearSession) return;
-            if (gVFExiting || gClearing) return;
-            VFRecoverIfCardsVisible(hv);
-            VFClearSyncVisibility(hv, [NSString stringWithFormat:@"appear+%.2f", dsec]);
-        });
-    }
+    // 6.4.13: 有上限的恢复链（16 次 × 0.12s），替代每个延时点各做一次检查。
+    VFRecoverAttempt(self.view, appearSession, 0, gVFMode);
+    NSInteger appearMode = gVFMode;
+    NSInteger appearGen = ++gVFAppearSyncGen;
+    dispatch_time_t appearSyncStart = dispatch_time(DISPATCH_TIME_NOW, 0);
+    VFScheduleAppearSyncStep(self.view, appearSession, appearMode, 0, appearGen, appearSyncStart);
     __weak UIView *wv = self.view;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *hv = wv;
-        if (gEnabled && !gVFExiting && hv && gVFVisState.session == appearSession) VFLockVerticalNativeCards(hv);
+        if (VF7SessionValidForMode(appearSession, hv, appearMode)) VFLockVerticalNativeCards(hv);
     });
 }
 
@@ -738,15 +796,13 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
         if (gVFMode == VF_MODE_CAPSULE && gVFCapsuleVisible) VFCapsuleLayout(host);
         if (hostSizeChanged && gVFMode == VF_MODE_CAPSULE && gVFCapsuleVisible) VFCapsuleScheduleLateRelayout(host);
         VFLayoutHUD(host);
-        if (gShowCustomBg) VFCustomBackgroundSync(host);
+        if (gShowCustomBg && !gVFModeSwitching) VFBackgroundUpdate(host, @"layout-change");
     }
-    if ((!gVFGearButton || gVFGearButton.hidden) && !gClearing && gVFClearPresented) {
-        static double lastLayoutSync = 0;
-        double nowL = CFAbsoluteTimeGetCurrent();
-        if (nowL - lastLayoutSync > 0.12) {
-            lastLayoutSync = nowL;
-            VFClearSyncVisibility(host, @"layout");
-        }
+    // 7.0.2: 保留布局触发的 0.12s 节流恢复语义，但合并为单一延迟任务：
+    // 连续 layoutSubviews 只排一次检查，快速路径不扫描视图树；实际恢复由
+    // host/session/mode 守卫确认仍是同一后台会话后再执行。
+    if (!gClearing && gVFClearPresented) {
+        VF7ScheduleReassert(host, @"layout");
     }
     if (gVFMemoryLabel && !gVFMemoryLabel.hidden) {
         static double lastMemRefresh = 0;
@@ -794,7 +850,7 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
 }
 - (void)fluidSwitcherGestureManager:(id)mgr didEndGesture:(id)gesture {
     %orig(mgr, gesture);
-    if (gEnabled && !gVFExiting && !gClearing && gVFHostView) {
+    if (gEnabled && !gClearing && gVFHostView) {
         BOOL onScr = VFClearSwitcherOnScreen(gVFHostView);
         // 6.4.5: 应用内上滑回桌面时 host 可能仍在窗口里，但系统并未真正进入后台，
         // 此时只有在已处于 Opening/Open 或系统权威判定可见时才允许 Armed -> Opening。
@@ -802,13 +858,20 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
         BOOL allow = onScr && (auth || gVFVisState.phase == VFPhaseOpening || gVFVisState.phase == VFPhaseOpen);
         VFDiagLogf(@"GEST-END on=%d auth=%d allow=%d phase=%s", onScr ? 1 : 0, auth ? 1 : 0, allow ? 1 : 0,
                    VFStatePhaseName(&gVFVisState));
+        // 7.1.8: 上滑退出（含上滑到中途按压后再松手）松手瞬间系统已开始卡片退场；
+        // 此时 auth=0 且仍处于 opening/open。立即同步进入离场流程，让背景和控件
+        // 与卡片一起淡出，不再等 viewDidDisappear 约 0.67s 后才隐藏。
+        if (allow && onScr && !auth &&
+            (gVFVisState.phase == VFPhaseOpen || gVFVisState.phase == VFPhaseOpening)) {
+            VFClearHideForLeave();
+        }
         VFVisDispatch(VFEvtGestureEnded, allow ? 1 : 0, @"gest-end");
     }
 }
 
 - (void)switcherContentController:(id)contentController layoutStateTransitionDidEndWithTransitionContext:(id)context {
     %orig;
-    if (!gEnabled || gVFExiting || gClearing) return;
+    if (!gEnabled || gClearing) return;
     VFTransitionEndSync(gVFHostView);
 }
 
@@ -862,7 +925,10 @@ static BOOL VFIsSwitcherScroll(UIScrollView *sv) {
         if (vis) {
             VFClearHideForLeave();
         } else {
-            VFVisDispatch(VFEvtToggleOpen, 0, @"home-open");
+            // 6.4.12/6.4.13: 双击 Home 只先授权 Armed，等系统真正显示 switcher 卡片后才 Open；
+            // 若系统未进入后台，settle 会回到 Hidden 并上锁，不再把 HUD 控件悬浮在应用界面上。
+            VFVisDispatch(VFEvtGestureBegan, 1, @"home-arm");
+            if (VFDiagActive()) VFDiagLogf(@"HOME-ARM phase=%s", VFStatePhaseName(&gVFVisState));
         }
     }
     %orig;

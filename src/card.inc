@@ -1,3 +1,6 @@
+// VFlow 7.0 module: card.inc
+// 7.0.1 rewrite: generated from verified platform behavior with unified session layer.
+
 // VFlow 5.0 module: VFCard.inc
 // 职责：卡片业务层：卡片命中测试、打开 App、删除单卡与统一退出契约
 // 注意：本文件由 Tweak.x 按依赖顺序包含，只通过共享契约与其它层交互。
@@ -6,6 +9,8 @@
 
 static BOOL VFIsCardContainerClass(NSString *cn) {
     if (!cn) return NO;
+    if ([cn isEqualToString:@"SBReusableSnapshotItemContainer"] ||
+        [cn isEqualToString:@"SBFluidSwitcherItemContainer"]) return YES;
     if ([cn containsString:@"Header"] || [cn containsString:@"Icon"]) return NO;
     return [cn containsString:@"SnapshotItemContainer"] || [cn containsString:@"FluidSwitcherItemContainer"] ||
            [cn containsString:@"ItemContainer"];
@@ -38,22 +43,17 @@ static UIView *VFHostForGestureView(UIView *v) {
 // contentOffset；只有找不到滚动视图时才回退到缓存。
 static UIScrollView *VFLiveOuterScrollForHost(UIView *host) {
     if (host) {
-        NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
-        int visited = 0;
         UIScrollView *best = nil;
         CGFloat bestH = -1.0;
-        while (stack.count > 0 && visited < 2500) {
-            UIView *v = stack.lastObject; [stack removeLastObject]; visited++;
-            if ([v isKindOfClass:[UIScrollView class]] && !VFViewIsInCard(v, host)) {
-                NSString *cn = NSStringFromClass([v class]);
-                if ([cn containsString:@"FluidSwitcherTouchPassThroughScrollView"] ||
-                    [cn containsString:@"AppSwitcherScrollView"]) {
-                    UIScrollView *sv = (UIScrollView *)v;
-                    CGFloat h = sv.contentSize.height + (fabs(sv.contentOffset.y) > 0.5 ? 10000.0 : 0.0);
-                    if (h > bestH) { bestH = h; best = sv; }
-                }
-            }
-            for (UIView *sub in v.subviews) [stack addObject:sub];
+        // P0-3: 复用 window 级外层 scroll 缓存，再按 host 子树归属过滤，
+        // 保持与原实现“只在 host 子树内选最佳 scroll view”的语义一致。
+        for (UIView *v in VFFindOuterScrolls(host)) {
+            if (![v isKindOfClass:[UIScrollView class]]) continue;
+            if (![v isDescendantOfView:host]) continue;
+            if (VFViewIsInCard(v, host)) continue;
+            UIScrollView *sv = (UIScrollView *)v;
+            CGFloat h = sv.contentSize.height + (fabs(sv.contentOffset.y) > 0.5 ? 10000.0 : 0.0);
+            if (h > bestH) { bestH = h; best = sv; }
         }
         if (best) return best;
     }
@@ -93,7 +93,6 @@ static NSInteger VFCardIndexForView(UIView *card, UIView *host) {
     return best;
 }
 
-// 6.3.4: strict tap hit-test in host coordinates. Card containers may be larger
 // than the visible scaled card (and can overlap in landscape), so a tap must be
 // inside the rendered cell rect before it is allowed to open a card.
 static NSInteger VFCardIndexAtVisiblePoint(UIView *host, CGPoint p, CGFloat inset) {
@@ -118,7 +117,6 @@ static NSInteger VFCardIndexAtVisiblePoint(UIView *host, CGPoint p, CGFloat inse
     return best;
 }
 
-// 6.3.8: actual visible card views are the single source of truth for tap hit-testing.
 static BOOL VFViewEffectivelyVisible(UIView *v, UIView *stop) {
     if (!v || !v.window) return NO;
     UIView *a = v; int hops = 0;
@@ -142,7 +140,7 @@ static NSInteger VFIndexForAppLayout(id layout) {
     if (!layout) return -1;
     id coord = VFCoordinator();
     if (!coord) return -1;
-    SEL sel = NSSelectorFromString(@"recentAppLayouts");
+    SEL sel = VFRecentAppLayoutsSelector();
     if (![coord respondsToSelector:sel]) return -1;
     id obj = ((id (*)(id, SEL))objc_msgSend)(coord, sel);
     if (![obj isKindOfClass:[NSArray class]]) return -1;
@@ -246,7 +244,6 @@ static UIView *VFCardContainerAtPoint(UIView *host, CGPoint p) {
     return hitCard;
 }
 
-// 6.2: app-icon/name header above a card. Tapping it should open that app instead of
 // being treated as blank space (which used to exit the switcher by mistake).
 static UIView *VFCardHeaderAtPoint(UIView *host, CGPoint p) {
     if (!host) return nil;
@@ -269,7 +266,6 @@ static UIView *VFCardHeaderAtPoint(UIView *host, CGPoint p) {
     return hit;
 }
 
-// 6.3.6: 点击判定不再把整行图标+名称头部当成卡片，只认头部里的图标本体；
 // 头部其余区域视为背景空白。
 static UIView *VFCardHeaderAtPointExact(UIView *host, CGPoint p) {
     if (!host) return nil;
@@ -321,7 +317,6 @@ static UIView *VFCardHeaderIconView(UIView *hdr) {
     return best;
 }
 
-// 6.2.27: pan starting on the app icon/name header should drag the same single
 // card, not be treated as a miss. Map the header's slot back to its visible card.
 static UIView *VFCardContainerForHeader(UIView *host, UIView *hdr) {
     if (!host || !hdr) return nil;
@@ -359,7 +354,7 @@ static void VFOpenCardAtIndex(NSInteger idx) {
     if (idx < 0) return;
     id coord = VFCoordinator();
     if (!coord) return;
-    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
+    SEL rsel = VFRecentAppLayoutsSelector();
     if (![coord respondsToSelector:rsel]) return;
     NSArray *layouts = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
     if (![layouts isKindOfClass:[NSArray class]] || (NSUInteger)idx >= layouts.count) {
@@ -377,9 +372,7 @@ static void VFOpenCardAtIndex(NSInteger idx) {
     // vgrid18: leaving the switcher into an app — the ✕ must go with the switcher.
     NSString *bid = VFLayoutBundleID(layout);
     if (bid.length) VFStampAppLastUsed(bid, [NSDate date]);
-    // 6.2: make the opened app the most recent one so the next switcher open puts
     // it first (grid/timeline index 0, capsule left card).
-    // 6.2: move the opened app to recents index 0 through SBAppSwitcherModel so its
 // delegate notifications also refresh the live switcher's layout list (calling
 // _addAppLayoutToFront: directly could reorder the bar but leave card indexes stale).
 SEL modelAddFront = NSSelectorFromString(@"addToFront:");
@@ -484,7 +477,7 @@ static id VFCardDisplayItemAtIndex(NSInteger idx) {
     if (idx < 0) return nil;
     id coord = VFCoordinator();
     if (!coord) return nil;
-    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
+    SEL rsel = VFRecentAppLayoutsSelector();
     if (![coord respondsToSelector:rsel]) return nil;
     NSArray *layouts = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
     if (![layouts isKindOfClass:[NSArray class]] || (NSUInteger)idx >= layouts.count) return nil;
@@ -502,13 +495,12 @@ static id VFCardDisplayItemAtIndex(NSInteger idx) {
     return item;
 }
 
-// 6.3.26: 清空全部后台分段动画的单步辅助。找出当前可见、即将被删除的那张真实卡片，
 // 先轻微缩小淡出，再调用原 bulk 删除接口；若删除失败恢复透明度/缩放。不截图、不建浮层。
 static UIView *VFClearVisibleCardForBundle(NSString *bid) {
     if (!bid.length || !gVFHostView) return nil;
     id coord = VFCoordinator();
     if (!coord) return nil;
-    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
+    SEL rsel = VFRecentAppLayoutsSelector();
     if (![coord respondsToSelector:rsel]) return nil;
     id obj = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);
     if (![obj isKindOfClass:[NSArray class]]) return nil;
@@ -535,7 +527,7 @@ static UIView *VFClearVisibleCardForBundle(NSString *bid) {
 
 static BOOL VFClearTryStageCardDelete(NSString *bid, id killer, SEL bulkSel, void (^completed)(void)) {
     if (!bid.length || !killer || !bulkSel || !gVFHostView || !gVFHostView.window ||
-        gVFExiting || UIAccessibilityIsReduceMotionEnabled()) return NO;
+        UIAccessibilityIsReduceMotionEnabled()) return NO;
     UIView *card = VFClearVisibleCardForBundle(bid);
     if (!card) return NO;
     UIWindow *win = card.window;
@@ -605,7 +597,6 @@ static BOOL VFKillCardItem(id item) {
     NSUInteger remain = VFRecentAppCount();
     gVFCachedCount = remain > 0 ? remain : 1;
     if (did) {
-        // 6.3.12: 只有删除事务确实成功才启动胶囊收敛重排；失败时不触发 5 轮延时布局。
         VFCapsuleAfterDelete(oldSel);
     }
     return did;

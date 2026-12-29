@@ -1,3 +1,5 @@
+// VFlow 7.0 module: hud_clear.inc
+
 // VFlow 6.3.45: 清空后台任务状态机（从 VFHUD.inc 拆出，降低单文件行数）
 // 依赖：VFCommon/VFPan 的前置声明与全局状态；仅由 VFHUD.inc 包含。
 
@@ -117,7 +119,6 @@ static void VFShowToast(NSString *text);
     @try { [vc presentViewController:p animated:YES completion:nil]; }
     @catch (__unused NSException *e) {}
 }
-// 6.3.45: 选图后在后台缩图 + JPEG 压缩 + 写盘，避免大图阻塞 SpringBoard 主线程触发 watchdog。
 static UIImage *VFBackgroundResizedImage(UIImage *img, CGFloat maxSide) {
     if (!img || img.size.width < 1.0 || img.size.height < 1.0) return nil;
     CGSize sz = img.size;
@@ -300,7 +301,7 @@ static void VFClearAllApps(void) {
     } else {
         VFVisDispatch(VFEvtClearHide, 0, @"clear-hide");
     }
-    SEL rsel = NSSelectorFromString(@"recentAppLayouts");
+    SEL rsel = VFRecentAppLayoutsSelector();
     NSArray *layouts = nil;
     if ([coord respondsToSelector:rsel]) {
         id obj = ((id (*)(id, SEL))objc_msgSend)(coord, rsel);

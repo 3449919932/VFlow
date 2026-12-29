@@ -1,3 +1,5 @@
+// VFlow 7.0 module: capsule.inc
+
 // VFlow 5.0-capsule module: VFCapsule.inc
 // 职责：胶囊外观层：自定义背景、底部无外框图标栏、左右双卡选择与栏位同步。
 // 原生双列后台 5.0 继续负责卡片快照、打开 App 与删除，本层只做胶囊 UI 与索引控制。
@@ -10,7 +12,6 @@
 static CAGradientLayer *gVFCapsuleGradientLayer = nil;
 static NSArray *gVFCapsuleLastBIDs = nil;
 static BOOL gVFCapsuleBarDragging = NO;
-static BOOL gVFCapsuleBottomBarSuspended = NO;
 static NSArray *VFRecentLayoutsSafe(void);
 static NSInteger VFCapsuleNearestIndex(UIScrollView *sc);
 static void VFCapsuleHighlightOnly(NSInteger selIdx);
@@ -26,32 +27,37 @@ static BOOL gVFCapsuleSnapRefreshPending = NO;
 static NSMutableSet *gVFCapsuleSnapChecked = nil;
 static NSMutableSet *gVFCapsuleBlankBIDs = nil;
 static int gVFCapsuleRevealGen = 0;
-static void VFCapsuleRevealChrome(UIView *host, int gen, double startTime);
+static void VFCapsuleRevealChrome(UIView *host, int gen, double startTime, uint32_t session);
 static void VFCapsuleRequestRelayout(UIView *host);
+static void VFCapsuleRequestLiveRelayout(UIView *host);
 static void VFCapsuleScheduleLateRelayout(UIView *host);
 static NSInteger VFCapsuleNearestIndexAtOffset(UIScrollView *sc, CGFloat offsetX);
 static NSInteger VFCapsuleNearestIndexAtOffsetY(UIScrollView *sc, CGFloat offsetY);
 static CGFloat VFCapsuleCenterYForIndex(UIScrollView *sc, NSInteger idx);
 static CGFloat VFCapsuleCenterXForIndex(UIScrollView *sc, NSInteger idx);
 static BOOL gVFCapsuleLiveRelayoutPending = NO;
+static BOOL gVFCapsuleSelectionLayoutDirty = NO;
 static CGSize gVFCapsuleBarBuiltSize = { -1.0, -1.0 };
 static BOOL gVFCapsuleBarBuiltSide = NO;
 static NSInteger gVFCapsuleDeleteSettleGen = 0;
 static NSInteger gVFCapsuleLateLayoutGen = 0;
+static NSInteger gVFCapsuleRequestLayoutGen = 0;
 static void VFCapsuleScheduleDeleteSettle(UIView *host);
-static void VFCapsuleSettlePass(UIView *host);
+static BOOL VFCapsuleSettlePass(UIView *host);
 static void VFCapsuleLayoutSide(UIView *host, VFLayout L, CGFloat W, CGFloat H, CGFloat safeTop, CGFloat hintY, CGFloat sb);
 static void VFCapsuleRebuildBarSide(NSArray *bids, NSUInteger n, NSInteger sel, BOOL same);
 static NSInteger gVFCapsuleSideAnimGen = 0;
 static BOOL gVFCapsuleSideAnimating = NO;
 static void VFCapsuleSideAnimReset(void);
 static NSInteger gVFCapsuleEmptyFadeGen = 0;
+static NSInteger gVFCapsuleLiveRelayoutGen = 0;
+static NSInteger gVFCapsuleSnapRefreshGen = 0;
+static uint32_t gVFCapsuleSnapWriteEpoch = 0;
 
-// 6.3.31: 最后一张卡被删除时，控件组（图标栏/提示/箭头/✕/内存/齿轮）一起淡出，
 // 再交给原有的 VFCapsuleHide 收尾；只动 alpha，不截图、不建浮层、不改删除与显隐状态机。
 
-#include "VFCapsuleSnapshots.inc"
-#include "VFCapsuleChrome.inc"
+#include "capsule_snapshots.inc"
+#include "capsule_chrome.inc"
     static VFCapsuleTarget *t = nil;
     if (!t) t = [[VFCapsuleTarget alloc] init];
     return t;
@@ -69,6 +75,10 @@ static void VFCapsuleApplyBg(UIView *host) {
         iv.userInteractionEnabled = NO;
         iv.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.09 alpha:1.0];
         iv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        // 新建背景默认不可见：由 VFBackgroundUpdate 按控件/揭示状态决定显示时机，
+        // 避免创建瞬间以 alpha=1 抢在控件之前露出造成壁纸不同步或闪烁。
+        iv.hidden = YES;
+        iv.alpha = 0.0;
         gVFCapsuleGradientLayer = [CAGradientLayer layer];
         gVFCapsuleGradientLayer.colors = @[
             (id)[UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:1].CGColor,
@@ -99,48 +109,103 @@ static void VFCapsuleApplyBg(UIView *host) {
     VFCapsuleEnsureBgOrder(host);
 }
 
-// Shared custom background layer for all three modes. In capsule mode the normal
-// capsule path manages it; in grid/timeline mode we reuse the exact same image view
-// so one switch controls every style.
-static void VFCustomBackgroundSync(UIView *host) {
-    UIView *hv = host ?: gVFHostView;
-    if (!hv) return;
-    UIView *bg = gVFCapsuleBg;
-    BOOL onScreen = VFClearSwitcherOnScreen(hv);
-    BOOL want = (gEnabled && !gVFExiting &&
-                 !gVFClearDismissed && gVFClearPresented && onScreen && gShowCustomBg);
-    if (!want) { if (bg) bg.hidden = YES; return; }
+// 7.0.2 P0: unified custom-background lifecycle for all three modes.
+// Background belongs to the switcher session, not to HUD control visibility:
+//   create/show : enabled + custom-bg-on + presented session + host on screen
+//   keep        : session/mode still active even if HUD controls are temporarily hidden
+//   hide        : disabled / user turned custom bg off / session dismissed or ended / host off screen
+//   recreate    : host changed (old host detached, new host rebuilds once)
+static BOOL VFBackgroundShouldBeVisible(UIView *host, uint32_t session) {
+    if (!gEnabled || !gShowCustomBg) return NO;
+    if (session == 0 || gVFVisState.session != session) return NO;
+    if (!VFStatePresented(&gVFVisState) || VFStateDismissed(&gVFVisState)) return NO;
+    if (!host || host != gVFHostView || !host.window) return NO;
+    // 7.0.5: background is part of the visible control layer, not of an early gesture
+    // phase. Show it only at the exact moment controls become visible, and hide it
+    // together with them. This removes both the early wallpaper lead-in (7.0.4) and the
+    // wallpaper-before-chrome gap (7.0.3) without adding timers or polling.
     if (gVFMode == VF_MODE_CAPSULE) {
-        // 6.3.39: 胶囊背景不再等胶囊控件/卡片就绪，随后台呈现立即创建并显示。
-        VFCapsuleApplyBg(hv);
-        bg = gVFCapsuleBg;
-        if (!bg) return;
-        // 6.3.42: 每次同步都校准背景层级，防止 SpringBoard 重排后背景盖住卡片。
-        VFCapsuleEnsureBgOrder(hv);
-        bg.hidden = NO;
-        VFCapsuleSetFrameIfChanged(bg, hv.bounds);
-        if (gVFCapsuleGradientLayer) VFCapsuleSetLayerFrameIfChanged(gVFCapsuleGradientLayer, bg.bounds);
+        if (!gVFCapsuleVisible) return NO;
+        if (!gVFCapsuleChromeShown &&
+            !(gVFModeSwitchBgHold && session == gVFVisState.session)) return NO;
+        return YES;
+    }
+    return gVFHUDRevealed != 0;
+}
+
+static BOOL VFBackgroundIsConsistent(UIView *host) {
+    BOOL want = VFBackgroundShouldBeVisible(host, gVFVisState.session);
+    UIView *bg = gVFCapsuleBg;
+    if (!want) {
+        // Hidden or not created yet is the correct state.
+        return (!bg || bg.hidden || bg.superview != host) ? YES : NO;
+    }
+    if (!bg || bg.superview != host || bg.hidden) return NO;
+    if (!CGRectEqualToRect(bg.frame, host.bounds)) return NO;
+    if (gVFMode == VF_MODE_CAPSULE && gVFCapsuleChromeShown &&
+        bg.alpha <= 0.01 && bg.layer.animationKeys.count == 0 &&
+        gVFCapsuleBar && gVFCapsuleBar.alpha > 0.5 && gVFCapsuleBar.layer.animationKeys.count == 0) return NO;
+    return YES;
+}
+
+static void VFBackgroundUpdate(UIView *host, NSString *why) {
+    // 7.0.6: 离场淡出期间任何 layout/system 回调都不得把背景硬切隐藏。
+    if (gVFLeaveFadeSession != 0 && gVFLeaveFadeSession == gVFVisState.session) return;
+    UIView *hv = host ?: gVFHostView;
+    if (!hv) {
+        if (gVFCapsuleBg && !gVFCapsuleBg.hidden) {
+            gVFCapsuleBg.hidden = YES;
+            VFDiagLogf(@"7-BG hide why=no-host");
+        }
         return;
     }
+    if (!VFBackgroundShouldBeVisible(hv, gVFVisState.session)) {
+        UIView *bg = gVFCapsuleBg;
+        if (bg) {
+            if (bg.layer.animationKeys.count > 0) {
+                [bg.layer removeAllAnimations];
+                bg.alpha = 1.0;
+            }
+            if (!bg.hidden) {
+                bg.hidden = YES;
+                VFDiagLogf(@"7-BG hide why=%@ phase=%s", why ?: @"?", VFStatePhaseName(&gVFVisState));
+            }
+        }
+        return;
+    }
+    UIView *bg = gVFCapsuleBg;
+    BOOL consistent = (bg && bg.superview == hv && !bg.hidden &&
+                       CGRectEqualToRect(bg.frame, hv.bounds));
+    if (consistent) {
+        if (gVFMode == VF_MODE_CAPSULE && gVFCapsuleChromeShown) {
+            BOOL barAnimating = (gVFCapsuleBar && gVFCapsuleBar.layer.animationKeys.count > 0);
+            BOOL bgAnimating = (bg.layer.animationKeys.count > 0);
+            if (barAnimating || bgAnimating) return;
+            if (bg.alpha <= 0.01) {
+                // 控件已完整显示但背景透明残留：补一段短淡入，避免壁纸永久缺失。
+                [UIView animateWithDuration:0.18 delay:0.0
+                                    options:(UIViewAnimationOptionCurveEaseOut |
+                                             UIViewAnimationOptionBeginFromCurrentState |
+                                             UIViewAnimationOptionAllowUserInteraction)
+                                 animations:^{ bg.alpha = 1.0; }
+                                 completion:nil];
+            }
+        }
+        return; // already visible at the right size: do not touch the hierarchy
+    }
+    BOOL wasHidden = (!bg || bg.hidden || bg.superview != hv);
+    // 模式切换进入胶囊时背景本就可见（modeSwitchBgHold），保持连续可见避免闪烁；
+    // 普通首次进入让背景和控件从同一 alpha 0 一起淡入，由 VFCapsuleRevealChrome 同步驱动。
+    BOOL holdBg = (gVFMode == VF_MODE_CAPSULE && gVFModeSwitchBgHold && !gVFCapsuleChromeShown);
+    BOOL chromeFadeIn = (!holdBg && gVFMode == VF_MODE_CAPSULE && gVFCapsuleBar &&
+                         gVFCapsuleBar.alpha < 0.05 &&
+                         gVFCapsuleBar.layer.animationKeys.count == 0);
     VFCapsuleApplyBg(hv);
     if (!gVFCapsuleBg) return;
+    gVFCapsuleBg.alpha = chromeFadeIn ? 0.0 : 1.0;
     gVFCapsuleBg.hidden = NO;
-    VFCapsuleSetFrameIfChanged(gVFCapsuleBg, hv.bounds);
-    if (gVFCapsuleGradientLayer) VFCapsuleSetLayerFrameIfChanged(gVFCapsuleGradientLayer, gVFCapsuleBg.bounds);
-    UIView *scrollAnchor = nil;
-    for (UIView *sub in hv.subviews) {
-        if ([NSStringFromClass([sub class]) isEqualToString:@"SBAppSwitcherScrollView"]) {
-            scrollAnchor = sub; break;
-        }
-    }
-    UIView *ref = nil;
-    if (gVFDragScrim && gVFDragScrim.superview == hv && gVFCapsuleBg != gVFDragScrim) ref = gVFDragScrim;
-    else if (scrollAnchor && gVFCapsuleBg.superview == hv && gVFCapsuleBg != scrollAnchor) ref = scrollAnchor;
-    if (ref) {
-        NSInteger bi = [hv.subviews indexOfObjectIdenticalTo:gVFCapsuleBg];
-        NSInteger ri = [hv.subviews indexOfObjectIdenticalTo:ref];
-        if (bi == NSNotFound || bi > ri) [hv insertSubview:gVFCapsuleBg belowSubview:ref];
-    }
+    VFCapsuleEnsureBgOrder(hv);
+    if (wasHidden) VFDiagLogf(@"7-BG show why=%@ phase=%s", why ?: @"?", VFStatePhaseName(&gVFVisState));
 }
 
 static UIImageView *VFCapsuleIconView(NSString *bid, CGFloat size, NSString *name) {
@@ -237,10 +302,10 @@ static void VFCapsuleHighlightOnly(NSInteger selIdx) {
             box.transform = targetT;
             continue;
         }
-        // 6.3.16: 选中框淡入并轻微放大，连续滑动时用 BeginFromCurrentState 衔接。
-        [UIView animateWithDuration:0.22 delay:0.0
-             usingSpringWithDamping:0.82 initialSpringVelocity:0.35
-                            options:(UIViewAnimationOptionBeginFromCurrentState |
+        // 选中框仍有克制的淡入/放大，视觉更干净，同时明显降低图层动画开销。
+        [UIView animateWithDuration:0.15 delay:0.0
+                            options:(UIViewAnimationOptionCurveEaseOut |
+                                     UIViewAnimationOptionBeginFromCurrentState |
                                      UIViewAnimationOptionAllowUserInteraction)
                          animations:^{
             box.alpha = targetAlpha;
@@ -258,8 +323,7 @@ static void VFCapsuleSetBarOffset(CGPoint target) {
         [sc setContentOffset:target animated:NO];
         return;
     }
-    // 6.3.16: 图标栏居中改为短缓动，避免松手后或重排后内容偏移硬跳。
-    [UIView animateWithDuration:0.24 delay:0.0
+    [UIView animateWithDuration:0.26 delay:0.0
                         options:(UIViewAnimationOptionCurveEaseOut |
                                  UIViewAnimationOptionBeginFromCurrentState |
                                  UIViewAnimationOptionAllowUserInteraction)
@@ -320,7 +384,7 @@ static void VFCapsuleRebuildBar(UIView *host) {
         gVFCapsuleBarBuiltSide = YES;
         gVFCapsuleBarBuiltSize = sc.bounds.size;
         VFCapsuleUpdateHighlight();
-        VFAdaptiveThemeUpdate(host, NO);
+        if (!same) VFAdaptiveThemeUpdate(host, NO);
         return;
     }
     if (!same) {
@@ -374,7 +438,7 @@ static void VFCapsuleRebuildBar(UIView *host) {
     gVFCapsuleBarBuiltSide = NO;
     gVFCapsuleBarBuiltSize = sc.bounds.size;
     VFCapsuleUpdateHighlight();
-    VFAdaptiveThemeUpdate(host, NO);
+    if (!same) VFAdaptiveThemeUpdate(host, NO);
 }
 
 static void VFCapsuleEnsure(UIView *host) {
@@ -461,7 +525,6 @@ static void VFCapsuleEnsure(UIView *host) {
     if (!gVFCapsuleClearButton || gVFCapsuleClearButton.superview != host) {
         if (gVFCapsuleClearButton) [gVFCapsuleClearButton removeFromSuperview];
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        // 6.3.29: 与内存胶囊统一为深底白图标，背景为浅色时由自适应主题一起切成浅底深色。
         btn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
         btn.layer.cornerRadius = 17.0;
         btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
@@ -509,7 +572,6 @@ static void VFCapsuleEnsure(UIView *host) {
 }
 
 static void VFCapsuleLayout(UIView *host) {
-    // 6.3.15: 胶囊不可见时（含退出后的 SpringBoard 残余 layout）直接返回，不在布局里做任何写入。
     if (!host || !gVFCapsuleVisible) return;
     UIView *bg = gVFCapsuleBg;
     if (bg && bg.superview == host) {
@@ -611,7 +673,6 @@ static void VFCapsuleLayout(UIView *host) {
         VFCapsuleSetHiddenIfChanged(gVFCapsuleSideToggle, YES);
     }
     if (gVFCapsuleArrow) {
-        // 6.3.14: 退出后 SpringBoard 仍可能再触发一次 layout；箭头只能在胶囊可见且下边栏模式下显示，
         // 不能像之前那样在 layout 里无条件设为 NO，否则横屏退出后会留下一个 ▼ 残影。
         BOOL showArrow = (gVFCapsuleVisible && !VFCapsuleSideMode());
         VFCapsuleSetHiddenIfChanged(gVFCapsuleArrow, !showArrow);
@@ -630,22 +691,21 @@ static void VFCapsuleSyncVisibility(UIView *root, NSString *why) {
     if (!hv) return;
     if (gVFHostView && hv != gVFHostView) return;
     BOOL onScreen = VFClearSwitcherOnScreen(hv);
-    BOOL want = (gEnabled && !gVFExiting &&
+    BOOL want = (gEnabled &&
                  !gVFClearDismissed && gVFClearPresented && onScreen);
     if (!want) {
         if (gEnabled && gVFVisState.phase == VFPhaseOpening &&
-            !gVFExiting && !gVFClearDismissed) return;
+            !gVFClearDismissed) return;
         VFCapsuleHide();
+        VFBackgroundUpdate(hv, @"capsule-hide");
         return;
     }
     BOOL wasVisible = gVFCapsuleVisible;
     if (!wasVisible) gVFSelectedIndex = 0;
-    // 6.3.15: 先置可见再布局，保证 VFCapsuleLayout 的可见性 guard 不会拦掉首次展示。
     VFStateSetCapsuleVisible(&gVFVisState, 1);
     VFCapsuleEnsure(hv);
     VFCapsuleLayout(hv);
     VFCapsuleRebuildBar(hv);
-    if (gVFCapsuleBg) gVFCapsuleBg.hidden = !gShowCustomBg;
     if (gVFCapsuleBar) gVFCapsuleBar.hidden = gVFCapsuleBottomBarSuspended;
     if (gVFCapsuleHint) gVFCapsuleHint.hidden = NO;
     if (gVFCapsuleArrow) gVFCapsuleArrow.hidden = VFCapsuleSideMode();
@@ -663,18 +723,22 @@ static void VFCapsuleSyncVisibility(UIView *root, NSString *why) {
         gVFCapsuleBlankBIDs = [NSMutableSet set];
         VFCapsuleCancelChromeAnimations();
         VFCapsuleSetChromeAlpha(0.0);
+        if (!gVFModeSwitchBgHold && gVFCapsuleBg) gVFCapsuleBg.alpha = 0.0;
         int gen = gVFCapsuleRevealGen;
+        uint32_t sess = gVFVisState.session;
         double st = CFAbsoluteTimeGetCurrent();
         __weak UIView *wh = hv;
-        double revealDelay = VFCapsuleSideMode() ? 0.0 : 0.10; // 6.3.46: 侧栏立即揭示，与卡片同步
+        // 侧栏/模式切换（背景已连续可见）立即揭示；普通首次进入保留短暂延迟等待原生卡片。
+        double revealDelay = (VFCapsuleSideMode() || gVFModeSwitchBgHold) ? 0.0 : 0.10;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(revealDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            VFCapsuleRevealChrome(wh, gen, st);
+            UIView *h = wh;
+            if (!VF7SessionValidForMode(sess, h, VF_MODE_CAPSULE) || !gVFCapsuleVisible || gen != gVFCapsuleRevealGen) return;
+            VFCapsuleRevealChrome(h, gen, st, sess);
         });
-        // 6.2: one follow-up relayout once the switcher is on screen, so card frames
         // always match the freshly reset selection/model order.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIView *h = wh;
-            if (!h || !gVFCapsuleVisible || gen != gVFCapsuleRevealGen) return;
+            if (!VF7SessionValidForMode(sess, h, VF_MODE_CAPSULE) || !gVFCapsuleVisible || gen != gVFCapsuleRevealGen) return;
             VFCapsuleRequestRelayout(h);
         });
     } else if (gVFCapsuleChromeShown) {
@@ -683,18 +747,48 @@ static void VFCapsuleSyncVisibility(UIView *root, NSString *why) {
     VFAdaptiveThemeUpdate(hv, NO);
 }
 
+// 7.0.6: 退场同步淡出时只重置胶囊状态，不立即 hidden，也不清掉正在进行的 alpha 动画。
+// 视觉隐藏由 VFHideHUD 的离场淡出统一收尾，与原生卡片退场同一节拍。
+static void VFCapsuleHideForLeaveFade(void) {
+    VFCapsuleEmptyFadeResetVisuals();
+    VFCapsuleSideAnimReset();
+    gVFCapsuleBottomBarSuspended = NO;
+    VFDragScrimReset();
+    gVFCapsuleDeleteSettleGen++;
+    gVFCapsuleLateLayoutGen++;
+    gVFCapsuleRequestLayoutGen++;
+    gVFCapsuleLiveRelayoutGen++;
+    gVFCapsuleLiveRelayoutPending = NO;
+    gVFCapsuleSnapRefreshGen++;
+    gVFCapsuleSnapRefreshPending = NO;
+    __sync_add_and_fetch(&gVFCapsuleSnapWriteEpoch, 1);
+    VFStateSetCapsuleVisible(&gVFVisState, 0);
+    gVFCapsuleRevealGen++;
+    gVFCapsuleChromeShown = NO;
+    gVFModeSwitchBgHold = NO;
+    gVFCapsuleSelectionLayoutDirty = NO;
+}
+
 static void VFCapsuleHide(void) {
+    gVFModeSwitchBgHold = NO;
     VFCapsuleSideAnimReset();
     gVFCapsuleBottomBarSuspended = NO;
     VFCapsuleEmptyFadeResetVisuals();
     VFDragScrimReset();
     gVFCapsuleDeleteSettleGen++;
     gVFCapsuleLateLayoutGen++;
+    gVFCapsuleRequestLayoutGen++;
+    gVFCapsuleLiveRelayoutGen++;
+    gVFCapsuleLiveRelayoutPending = NO;
+    gVFCapsuleSnapRefreshGen++;
+    gVFCapsuleSnapRefreshPending = NO;
+    __sync_add_and_fetch(&gVFCapsuleSnapWriteEpoch, 1);
     VFStateSetCapsuleVisible(&gVFVisState, 0);
     gVFCapsuleRevealGen++;
     gVFCapsuleChromeShown = NO;
+    gVFCapsuleSelectionLayoutDirty = NO;
     VFCapsuleCancelChromeAnimations();
-    if (gVFCapsuleBg) gVFCapsuleBg.hidden = YES;
+    // 7.0.2: 背景不随 HUD 控件隐藏；由 VFBackgroundUpdate 按会话/模式/条件统一管理。
     if (gVFCapsuleBar) gVFCapsuleBar.hidden = YES;
     if (gVFCapsuleHint) gVFCapsuleHint.hidden = YES;
     if (gVFCapsuleArrow) gVFCapsuleArrow.hidden = YES;
@@ -704,6 +798,8 @@ static void VFCapsuleHide(void) {
 
 static void VFCapsuleRequestRelayout(UIView *host) {
     if (!host) return;
+    NSInteger reqGen = ++gVFCapsuleRequestLayoutGen;
+    gVFCapsuleSelectionLayoutDirty = NO;
     [host setNeedsLayout];
     [host layoutIfNeeded];
     NSArray *scrolls = VFFindOuterScrolls(host);
@@ -713,8 +809,8 @@ static void VFCapsuleRequestRelayout(UIView *host) {
     }
     // Nudge the outer scroll view a hair so SpringBoard runs a modifier transaction
     // and re-queries frameForIndex: with the new selected/next pair.
-    NSArray *ss0 = VFFindOuterScrolls(host);
-    for (UIScrollView *sv in ss0) {
+    // P0-3: reuse the lookup above instead of scanning the window tree a second time.
+    for (UIScrollView *sv in scrolls) {
         CGPoint co = sv.contentOffset;
         sv.contentOffset = CGPointMake(0.0, co.y + 0.01);
         sv.contentOffset = CGPointMake(0.0, co.y);
@@ -722,10 +818,12 @@ static void VFCapsuleRequestRelayout(UIView *host) {
     VFCapsuleRebuildBar(host);
     VFCapsuleLayout(host);
     VFCapsuleApplyKnownFallbacks(host);
+    uint32_t sess = gVFVisState.session;
     __weak UIView *wh = host;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *h = wh;
-        if (!h || !gVFCapsuleVisible || gVFExiting) return;
+        if (!VF7SessionValidForMode(sess, h, VF_MODE_CAPSULE)) return;
+        if (!gVFCapsuleVisible || reqGen != gVFCapsuleRequestLayoutGen) return;
         [h setNeedsLayout];
         NSArray *ss = VFFindOuterScrolls(h);
         for (UIScrollView *sv in ss) [sv setNeedsLayout];
@@ -735,16 +833,35 @@ static void VFCapsuleRequestRelayout(UIView *host) {
     });
 }
 
-// 6.4.9: 旋转/切模式/切停靠后补一次延迟重排，给 SpringBoard 已缓存的旧卡片容器
+// 不再像最终重排那样重建图标栏、重复应用主题和追加 0.03s 的第二次整层布局。
+static void VFCapsuleRequestLiveRelayout(UIView *host) {
+    if (!host || !gVFCapsuleVisible) return;
+    [host setNeedsLayout];
+    [host layoutIfNeeded];
+    NSArray *scrolls = VFFindOuterScrolls(host);
+    for (UIScrollView *sv in scrolls) [sv setNeedsLayout];
+    for (UIScrollView *sv in scrolls) [sv layoutIfNeeded];
+    for (UIScrollView *sv in scrolls) {
+        CGPoint co = sv.contentOffset;
+        sv.contentOffset = CGPointMake(0.0, co.y + 0.01);
+        sv.contentOffset = CGPointMake(0.0, co.y);
+    }
+    VFCapsuleUpdateHighlight();
+    VFCapsuleLayout(host);
+    VFCapsuleApplyKnownFallbacks(host);
+}
+
 // 再一次按当前 modifier 几何落位的机会；不改动画顺序，也不直接操作卡片视图。
 static void VFCapsuleScheduleLateRelayout(UIView *host) {
     UIView *hv = host ?: gVFHostView;
     if (!hv) return;
     NSInteger gen = ++gVFCapsuleLateLayoutGen;
+    uint32_t sess = gVFVisState.session;
     __weak UIView *wh = hv;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *h = wh;
-        if (!h || gen != gVFCapsuleLateLayoutGen || !gVFCapsuleVisible || gVFExiting) return;
+        if (!VF7SessionValidForMode(sess, h, VF_MODE_CAPSULE)) return;
+        if (gen != gVFCapsuleLateLayoutGen || !gVFCapsuleVisible) return;
         if (gVFPanActive || gVFCapsuleBarDragging) return;
         VFCapsuleRequestRelayout(h);
     });
@@ -755,6 +872,7 @@ static void VFSelectIndex(NSInteger idx, BOOL logIt) {
     if (n <= 0) return;
     if (idx < 0) idx = 0;
     if (idx >= n) idx = n - 1;
+    gVFCapsuleSelectionLayoutDirty = NO;
     if (idx == gVFSelectedIndex) {
         VFCapsuleRebuildBar(gVFHostView);
         return;
@@ -766,7 +884,6 @@ static void VFSelectIndex(NSInteger idx, BOOL logIt) {
 static void VFCapsuleAfterDelete(NSInteger oldIndex) {
     if (gVFMode != VF_MODE_CAPSULE) return;
     NSUInteger remain = VFRecentAppCount();
-    // 6.3.19: 删除前抓一张旧图标栏快照，重建后叠在新图标栏上做短交叉淡出，
     // 盖住图标列表重建/选中框换位的一帧跳变。只做展示层，不改变 rebuild/布局顺序。
     UIView *deleteBarHost = gVFHostView;
     UIView *deleteBar = gVFCapsuleBar;
@@ -801,8 +918,8 @@ static void VFCapsuleAfterDelete(NSInteger oldIndex) {
         [newBar addSubview:oldBarGhost];
         BOOL side = VFCapsuleSideMode();
         // 旧图标条朝删除补位方向轻移一小段并淡出；新图标栏在下层直接接管交互。
-        [UIView animateWithDuration:0.20 delay:0.0
-             usingSpringWithDamping:0.94 initialSpringVelocity:0.15
+        [UIView animateWithDuration:0.18 delay:0.0
+             usingSpringWithDamping:0.96 initialSpringVelocity:0.10
                             options:(UIViewAnimationOptionCurveEaseOut |
                                      UIViewAnimationOptionBeginFromCurrentState |
                                      UIViewAnimationOptionAllowUserInteraction)
@@ -858,7 +975,7 @@ static BOOL VFCapsulePointInBar(UIView *root, CGPoint p) {
 static NSArray *VFRecentLayoutsSafe(void) {
     id coord = VFCoordinator();
     if (!coord) return @[];
-    SEL s = NSSelectorFromString(@"recentAppLayouts");
+    SEL s = VFRecentAppLayoutsSelector();
     if (![coord respondsToSelector:s]) return @[];
     id a = ((id (*)(id, SEL))objc_msgSend)(coord, s);
     return [a isKindOfClass:[NSArray class]] ? a : @[];
@@ -869,7 +986,7 @@ static NSArray *VFRecentLayoutsSafe(void) {
 
 // 给独立侧栏/其他胶囊模块用的轻量接口；VFlow 主包默认不启用任何侧栏 UI。
 FOUNDATION_EXPORT BOOL VFlowCapsuleIsActive(void) {
-    return (gVFMode == VF_MODE_CAPSULE && gVFCapsuleVisible && gEnabled && !gVFExiting);
+    return (gVFMode == VF_MODE_CAPSULE && gVFCapsuleVisible && gEnabled);
 }
 
 FOUNDATION_EXPORT UIView *VFlowCapsuleHostView(void) {
@@ -914,7 +1031,7 @@ FOUNDATION_EXPORT void VFlowCapsuleSuspendBottomBar(BOOL suspended) {
     gVFCapsuleBottomBarSuspended = suspended;
     if (gVFCapsuleBar) {
         // 只有确实处于胶囊可见态时才允许恢复底栏；进入 App/退场后绝不把已隐藏底栏重新显示。
-        BOOL canShow = (!suspended && gVFCapsuleVisible && gEnabled && !gVFExiting && gVFMode == VF_MODE_CAPSULE);
+        BOOL canShow = (!suspended && gVFCapsuleVisible && gEnabled && gVFMode == VF_MODE_CAPSULE);
         gVFCapsuleBar.hidden = !canShow;
     }
 }

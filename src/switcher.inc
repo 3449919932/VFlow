@@ -1,3 +1,6 @@
+// VFlow 7.0 module: switcher.inc
+// 7.0.1 rewrite: generated from verified platform behavior with unified session layer.
+
 // VFlow 5.0 module: VFModifiers.inc
 // 职责：SwitcherModifier 适配层：SBMixedGridSwitcherModifier 几何覆盖与布局参数
 // 注意：本文件由 Tweak.x 按依赖顺序包含，只通过共享契约与其它层交互。
@@ -38,10 +41,63 @@ static NSUInteger VFModifierCount(SBMixedGridSwitcherModifier *m) {
     return gVFCachedCount;
 }
 
+// 7.0.7 perf P0-1: VFLayoutFromModifier 是 SpringBoard 几何查询的最高频入口。
+// VFLayoutMake 会读屏幕/方向/安全区并重建整份布局；滚动与动画期间相同输入会被连续查询多次。
+// 这里用带完整输入键的小型缓存（4 槽，避免 grid 与 grid->Home modifier 交替时互相淘汰），
+// 任一影响布局的输入变化都会自然 miss 并重新计算，不依赖任何猜测性失效时机。
+#define VF_LAYOUT_CACHE_SLOTS 4
+typedef struct {
+    BOOL valid;
+    uintptr_t modifier;
+    CGRect bounds;
+    CGRect hostBounds;
+    CGRect screenBounds;
+    CGFloat headerH;
+    CGFloat nativeScale;
+    CGFloat safeTop;
+    CGFloat safeBottom;
+    CGFloat resolvedSafeTop;
+    NSUInteger count;
+    NSInteger mode;
+    NSInteger dock;
+    NSInteger selectedIndex;
+    NSInteger clampedSelectedIndex;
+    int orientationProbe;
+    VFLayout layout;
+    BOOL layoutLandscape;
+    CGFloat capsuleCardScale;
+} VFLayoutCacheEntry;
+static VFLayoutCacheEntry gVFLayoutCache[VF_LAYOUT_CACHE_SLOTS];
+static NSUInteger gVFLayoutCacheNext = 0;
+
+static BOOL VFLayoutCacheEntryMatches(const VFLayoutCacheEntry *e, uintptr_t modifier,
+                                      CGRect bounds, CGRect hostBounds, CGRect screenBounds,
+                                      CGFloat headerH, CGFloat nativeScale,
+                                      CGFloat safeTop, CGFloat safeBottom, CGFloat resolvedSafeTop,
+                                      NSUInteger count, NSInteger mode, NSInteger dock,
+                                      NSInteger selectedIndex, int orientationProbe) {
+    return e->valid
+        && e->modifier == modifier
+        && CGRectEqualToRect(e->bounds, bounds)
+        && CGRectEqualToRect(e->hostBounds, hostBounds)
+        && CGRectEqualToRect(e->screenBounds, screenBounds)
+        && e->headerH == headerH
+        && e->nativeScale == nativeScale
+        && e->safeTop == safeTop
+        && e->safeBottom == safeBottom
+        && e->resolvedSafeTop == resolvedSafeTop
+        && e->count == count
+        && e->mode == mode
+        && e->dock == dock
+        && e->selectedIndex == selectedIndex
+        && e->orientationProbe == orientationProbe;
+}
+
 static VFLayout VFLayoutFromModifier(SBMixedGridSwitcherModifier *m) {
+    CGRect screen = [UIScreen mainScreen].bounds;
     CGRect b = CGRectZero;
     if ([m respondsToSelector:@selector(switcherViewBounds)]) b = [m switcherViewBounds];
-    if (b.size.width < 1.0 || b.size.height < 1.0) b = [UIScreen mainScreen].bounds;
+    if (b.size.width < 1.0 || b.size.height < 1.0) b = screen;
     CGFloat hh = 26.0;
     if ([m respondsToSelector:@selector(_cardHeaderHeight)]) {
         CGFloat v = [m _cardHeaderHeight];
@@ -50,7 +106,56 @@ static VFLayout VFLayoutFromModifier(SBMixedGridSwitcherModifier *m) {
     // Do NOT query [m scaleForIndex:] here: SpringBoard's implementation calls
     // _frameForIndex:applyScrollViewContentOffset:, which would recurse forever.
     if (gVFNativeScale <= 0.0) gVFNativeScale = (gVFMode == VF_MODE_TIMELINE) ? 0.420 : 0.392;
-    return VFLayoutMake(VFModifierCount(m), b, hh, gVFNativeScale);
+
+    NSUInteger count = VFModifierCount(m);
+    UIView *host = gVFHostView;
+    CGRect hostBounds = host ? host.bounds : CGRectZero;
+    CGFloat safeTop = gVFSafeTopInset;
+    CGFloat safeBottom = gVFSafeBottomInset;
+    CGFloat resolvedSafeTop = VFCapsuleSideMode() ? VFResolvedSafeTopInset(host) : 0.0;
+    NSInteger mode = (NSInteger)gVFMode;
+    NSInteger dock = (NSInteger)gVFCapsuleDock;
+    NSInteger selected = (NSInteger)gVFSelectedIndex;
+    int probe = VFProbeOrientationState();
+    uintptr_t modifierKey = (uintptr_t)(__bridge void *)m;
+
+    for (NSUInteger i = 0; i < VF_LAYOUT_CACHE_SLOTS; i++) {
+        VFLayoutCacheEntry *e = &gVFLayoutCache[i];
+        if (!VFLayoutCacheEntryMatches(e, modifierKey, b, hostBounds, screen, hh,
+                                       gVFNativeScale, safeTop, safeBottom, resolvedSafeTop,
+                                       count, mode, dock, selected, probe)) continue;
+        // VFLayoutMake 会写入这些全局状态；命中缓存时按同一次布局的结果原样恢复。
+        gVFLayoutLandscape = e->layoutLandscape;
+        gVFCapsuleCardScale = e->capsuleCardScale;
+        if (gVFMode == VF_MODE_CAPSULE) gVFSelectedIndex = e->clampedSelectedIndex;
+        return e->layout;
+    }
+
+    VFLayout L = VFLayoutMake(count, b, hh, gVFNativeScale);
+    VFLayoutCacheEntry *slot = &gVFLayoutCache[gVFLayoutCacheNext];
+    gVFLayoutCacheNext = (gVFLayoutCacheNext + 1) % VF_LAYOUT_CACHE_SLOTS;
+    memset(slot, 0, sizeof(*slot));
+    slot->valid = YES;
+    slot->modifier = modifierKey;
+    slot->bounds = b;
+    slot->hostBounds = hostBounds;
+    slot->screenBounds = screen;
+    slot->headerH = hh;
+    slot->nativeScale = gVFNativeScale;
+    slot->safeTop = safeTop;
+    slot->safeBottom = safeBottom;
+    slot->resolvedSafeTop = resolvedSafeTop;
+    slot->count = count;
+    slot->mode = mode;
+    slot->dock = dock;
+    // 记录本次真实布局前的原始选中值；下一次调用若仍越界会再走一次计算并夹紧。
+    slot->selectedIndex = selected;
+    slot->clampedSelectedIndex = (NSInteger)gVFSelectedIndex;
+    slot->orientationProbe = probe;
+    slot->layout = L;
+    slot->layoutLandscape = gVFLayoutLandscape;
+    slot->capsuleCardScale = gVFCapsuleCardScale;
+    return L;
 }
 
 // vgrid1: read the live vertical scroll offset from SpringBoard's own scroll view.
@@ -118,11 +223,15 @@ static BOOL VFIsSwitcherScrollView(UIScrollView *sv) {
     if (!sv) return NO;
     if (objc_getAssociatedObject(sv, "VFlowCapsuleBarScroll")) return NO;
     if (objc_getAssociatedObject(sv, "VFlowHUD")) return NO;
-    if (gVFExiting) return NO;
     if (VFViewIsInCard(sv, nil)) return NO;    // scroll views inside a card snapshot are not the grid
-    Class sc = NSClassFromString(@"SBAppSwitcherScrollView");
+    static Class sc = Nil;
+    static Class pt = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sc = NSClassFromString(@"SBAppSwitcherScrollView");
+        pt = NSClassFromString(@"SBFluidSwitcherTouchPassThroughScrollView");
+    });
     if (sc && [sv isKindOfClass:sc]) return YES;
-    Class pt = NSClassFromString(@"SBFluidSwitcherTouchPassThroughScrollView");
     if (pt && [sv isKindOfClass:pt]) return YES;
     UIView *v = sv.superview;
     for (int i = 0; i < 5 && v; i++) {

@@ -1,3 +1,5 @@
+// VFlow 7.0 module: capsule_snapshots.inc
+
 // VFlow 6.3.15: 胶囊快照缓存与兜底显示（从 VFCapsule.inc 拆出，降低单文件行数压力）
 // 依赖：VFCapsule.inc 中的前向声明、全局缓存变量与 VFCapsuleIconView。
 
@@ -28,14 +30,26 @@ static NSString *VFCapsuleSnapPath(NSString *bid) {
             [VFCapsuleSanitizeBID(bid) stringByAppendingString:@".jpg"]];
 }
 
-// 6.3.36: 内存快照缓存上限，避免长时间胶囊模式下打开过大量 App 后 SpringBoard 常驻图片膨胀；
 // 被淘汰的图盘上仍有 jpg，需要时 VFCapsuleCachedSnap 会重新读盘。
+static const NSUInteger kVFCapsuleSnapMemMax = 10;
+static NSMutableArray *gVFCapsuleSnapLRU = nil;
+
+static void VFCapsuleSnapLRUTouch(NSString *bid) {
+    if (!bid.length) return;
+    if (!gVFCapsuleSnapLRU) gVFCapsuleSnapLRU = [NSMutableArray array];
+    NSUInteger idx = [gVFCapsuleSnapLRU indexOfObject:bid];
+    if (idx != NSNotFound) [gVFCapsuleSnapLRU removeObjectAtIndex:idx];
+    [gVFCapsuleSnapLRU addObject:bid];
+}
+
 static void VFCapsuleTrimSnapCache(NSUInteger maxCount) {
     if (!gVFCapsuleSnapCache || gVFCapsuleSnapCache.count <= maxCount) return;
     while (gVFCapsuleSnapCache.count > maxCount) {
-        NSString *oldKey = gVFCapsuleSnapCache.allKeys.firstObject;
+        NSString *oldKey = gVFCapsuleSnapLRU.firstObject;
+        if (!oldKey) oldKey = gVFCapsuleSnapCache.allKeys.firstObject;
         if (!oldKey) break;
         [gVFCapsuleSnapCache removeObjectForKey:oldKey];
+        [gVFCapsuleSnapLRU removeObject:oldKey];
     }
 }
 
@@ -43,16 +57,16 @@ static UIImage *VFCapsuleCachedSnap(NSString *bid) {
     if (!bid.length) return nil;
     if (!gVFCapsuleSnapCache) gVFCapsuleSnapCache = [NSMutableDictionary dictionary];
     UIImage *img = gVFCapsuleSnapCache[bid];
-    if (img) return img;
+    if (img) { VFCapsuleSnapLRUTouch(bid); return img; }
     img = [UIImage imageWithContentsOfFile:VFCapsuleSnapPath(bid)];
     if (img) {
         gVFCapsuleSnapCache[bid] = img;
-        VFCapsuleTrimSnapCache(24);
+        VFCapsuleSnapLRUTouch(bid);
+        VFCapsuleTrimSnapCache(kVFCapsuleSnapMemMax);
     }
     return img;
 }
 
-// 6.3.45: 磁盘快照缓存串行队列写入，限制保留数量与有效期，避免长期占用存储和残留旧截图。
 static dispatch_queue_t VFCapsuleSnapQueue(void) {
     static dispatch_queue_t q = nil;
     static dispatch_once_t once;
@@ -104,29 +118,60 @@ static void VFCapsuleSaveSnap(NSString *bid, UIImage *img) {
     if (gVFCapsuleLastSnapSave.count > 96) [gVFCapsuleLastSnapSave removeAllObjects];
     gVFCapsuleLastSnapSave[bid] = @(now);
     gVFCapsuleSnapCache[bid] = img;
-    VFCapsuleTrimSnapCache(24);
+    VFCapsuleSnapLRUTouch(bid);
+    VFCapsuleTrimSnapCache(kVFCapsuleSnapMemMax);
     NSString *path = VFCapsuleSnapPath(bid);
-    // 6.3.40: JPEG 压缩放后台低优先级队列；6.3.45: 改专用串行队列并顺带清理过期快照。
+    uint32_t epoch = __sync_add_and_fetch(&gVFCapsuleSnapWriteEpoch, 0);
     dispatch_async(VFCapsuleSnapQueue(), ^{
         @autoreleasepool {
+            if (__sync_add_and_fetch(&gVFCapsuleSnapWriteEpoch, 0) != epoch) return;
             NSData *data = UIImageJPEGRepresentation(img, 0.86);
-            if (data && [data writeToFile:path atomically:YES]) VFCapsulePruneDiskCache(path);
+            if (__sync_add_and_fetch(&gVFCapsuleSnapWriteEpoch, 0) != epoch) return;
+            if (data && [data writeToFile:path atomically:YES]) {
+                static NSUInteger saveCount = 0;
+                if ((++saveCount % 8) == 0) VFCapsulePruneDiskCache(path);
+            }
         }
     });
 }
 
+// 7.1.3 perf P0-6: 胶囊兜底快照按“屏幕上实际卡片尺寸 × 屏幕 scale”渲染。
+// 原实现按 card.bounds（SpringBoard ItemContainer 为全屏尺寸）× 2~3x 捕获，单张约 1170x2532，
+// 但最终只显示在胶囊卡片（约屏幕 40% 宽）里。改为按 card->window 的实际缩放/旋转变换渲染，
+// 像素尺寸与最终显示一致，不损失显示清晰度，同时位图/JPEG 编码/磁盘写入开销大幅下降。
 static UIImage *VFCapsuleCaptureView(UIView *v) {
     if (!v) return nil;
-    CGSize sz = v.bounds.size;
-    if (sz.width < 10.0 || sz.height < 10.0) return nil;
+    UIWindow *win = v.window;
+    if (!win) return nil;
+    CGRect b = v.bounds;
+    if (b.size.width < 10.0 || b.size.height < 10.0) return nil;
+    CGRect wr = [v convertRect:b toView:win];
+    if (CGRectIsEmpty(wr) || wr.size.width < 4.0 || wr.size.height < 4.0) return nil;
+    CGPoint p0 = [v convertPoint:CGPointMake(CGRectGetMinX(b), CGRectGetMinY(b)) toView:win];
+    CGPoint p1 = [v convertPoint:CGPointMake(CGRectGetMinX(b) + 1.0, CGRectGetMinY(b)) toView:win];
+    CGPoint p2 = [v convertPoint:CGPointMake(CGRectGetMinX(b), CGRectGetMinY(b) + 1.0) toView:win];
+    CGAffineTransform t = CGAffineTransformMake(p1.x - p0.x, p1.y - p0.y,
+                                                p2.x - p0.x, p2.y - p0.y,
+                                                p0.x, p0.y);
+    CGFloat det = t.a * t.d - t.b * t.c;
+    if (!isfinite(det) || fabs(det) < 0.0001) return nil;
+    CGFloat scale = win.screen ? win.screen.scale : [UIScreen mainScreen].scale;
+    if (scale < 1.0) scale = 1.0;
     UIImage *img = nil;
     @try {
         UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-        fmt.scale = MIN(3.0, MAX(2.0, [UIScreen mainScreen].scale));
+        fmt.scale = scale;
         fmt.opaque = NO;
-        UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+        UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc]
+            initWithBounds:CGRectMake(0.0, 0.0, wr.size.width, wr.size.height) format:fmt];
         img = [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            [v drawViewHierarchyInRect:CGRectMake(0.0, 0.0, sz.width, sz.height) afterScreenUpdates:NO];
+            CGContextRef c = ctx.CGContext;
+            CGContextSaveGState(c);
+            CGContextTranslateCTM(c, -wr.origin.x, -wr.origin.y);
+            CGContextConcatCTM(c, t);
+            CGContextClipToRect(c, b);
+            [v drawViewHierarchyInRect:b afterScreenUpdates:NO];
+            CGContextRestoreGState(c);
         }];
     } @catch (__unused NSException *e) { img = nil; }
     return img;
@@ -138,21 +183,31 @@ static void VFCapsuleResetCaches(BOOL clearSavedSnapCache) {
     [gVFCapsuleSnapChecked removeAllObjects];
     [gVFCapsuleBlankBIDs removeAllObjects];
     if (clearSavedSnapCache && gVFCapsuleSnapCache) [gVFCapsuleSnapCache removeAllObjects];
+    if (clearSavedSnapCache) [gVFCapsuleSnapLRU removeAllObjects];
     gVFCapsuleLastBIDs = nil;
+    gVFCapsuleSnapRefreshGen++;
     gVFCapsuleSnapRefreshPending = NO;
 }
 
+// 7.1.3 perf P0-6: 复用 24x24 采样上下文与像素缓冲，避免每次空白检测都创建/销毁
+// CGBitmapContext 和 RGB 色彩空间。仅在主线程的胶囊快照刷新路径调用。
 static BOOL VFCapsuleImageIsBlank(UIImage *img) {
     if (!img || !img.CGImage) return YES;
     const int W = 24, H = 24;
-    unsigned char px[24 * 24 * 4];
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(px, W, H, 8, W * 4, cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(cs);
-    if (!ctx) return YES;
-    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, W, H), img.CGImage);
-    CGContextRelease(ctx);
+    static CGContextRef sCtx = NULL;
+    static CGColorSpaceRef sCS = NULL;
+    static unsigned char sPx[24 * 24 * 4];
+    if (!sCtx) {
+        if (!sCS) sCS = CGColorSpaceCreateDeviceRGB();
+        if (!sCS) return YES;
+        sCtx = CGBitmapContextCreate(sPx, W, H, 8, W * 4, sCS,
+                                     kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        if (!sCtx) return YES;
+    }
+    memset(sPx, 0, sizeof(sPx));
+    CGContextClearRect(sCtx, CGRectMake(0.0, 0.0, W, H));
+    CGContextDrawImage(sCtx, CGRectMake(0.0, 0.0, W, H), img.CGImage);
+    unsigned char *px = sPx;
     double sum = 0.0, sum2 = 0.0;
     double minL = 1.0, maxL = 0.0;
     int n = W * H;
@@ -241,7 +296,6 @@ static void VFCapsuleShowFallback(UIView *card, NSString *bid) {
         iv.hidden = NO;
         [card bringSubviewToFront:iv];
         if (created && !UIAccessibilityIsReduceMotionEnabled()) {
-            // 6.3.16: 缓存快照淡入覆盖占位/空白卡，旧占位等淡入完成再移除。
             iv.alpha = 0.0;
             [UIView animateWithDuration:0.22 delay:0.0
                                 options:(UIViewAnimationOptionCurveEaseOut |
@@ -338,7 +392,6 @@ static void VFCapsuleRefreshSnapshots(UIView *host) {
                 if (UIAccessibilityIsReduceMotionEnabled()) {
                     [ov removeFromSuperview];
                 } else {
-                    // 6.3.16: 真实快照已恢复，兜底层淡出而不是瞬间消失。
                     ov.hidden = NO;
                     ov.alpha = 1.0;
                     [UIView animateWithDuration:0.22 delay:0.0

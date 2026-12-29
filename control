@@ -1,10 +1,10 @@
 Package: com.vflow.tweak
 Name: VFlow 三合一后台
-Version: 6.4.11
+Version: 7.1.9
 Architecture: iphoneos-arm64e
-Description: VFlow 6.4.11：修复 6.4.9 卡片恢复在应用前台误触发导致 HUD 悬浮在应用上的问题；恢复条件增加 switcher 可见校验；软件包图标改为 Sileo 兼容的 HTTPS 图标并保留本地图标文件。
+Description: VFlow 7.1.9 性能优化版：局部卡片渲染 + 呼出同步链合并 + 主题幂等 + 胶囊快照按屏幕尺寸捕获 + 系统主题采样按壁纸版本缓存；Arm 阶段桌面滚动不再误呼出；模式切换去掉重复布局并保持背景连续；胶囊揭示检测加 0.60s 上限兜底；上滑松手即与卡片同步淡出背景和控件；退出桌面时不再强制显露 switcher 残卡。
 Maintainer: 大飞鱼
 Author: 大飞鱼
 Section: Tweaks
-Depends: mobilesubstrate (>= 0.9.5000), firmware (>= 15.0), firmware (<= 17.3.1)
 Icon: https://aka.doubaocdn.com/s/vYjYEBUTXA
+Depends: mobilesubstrate (>= 0.9.5000), firmware (>= 15.0), firmware (<= 17.3.1)

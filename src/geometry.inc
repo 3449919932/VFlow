@@ -1,3 +1,6 @@
+// VFlow 7.0 module: geometry.inc
+// 7.0.1 rewrite: generated from verified platform behavior with unified session layer.
+
 // VFlow Unified module: VFGeometry.inc
 // Three layout modes selected by gVFMode:
 //   0 = 5.0 dual-column grid
@@ -5,7 +8,64 @@
 //   2 = capsule two-card preview
 #pragma mark - Layout (single source of truth)
 
-#include "VFGeometryPure.inc"
+// VFlow 6.4.4: pure-C geometry math shared by VFGeometry and host tests.
+// 不依赖 UIKit / CoreGraphics，可直接用 cc 在主机编译测试。
+#ifndef VF_GEOMETRY_PURE_INC
+#define VF_GEOMETRY_PURE_INC
+
+static inline long long VFGeoClampIndex(long long count, long long sel) {
+    if (count <= 0) return 0;
+    if (sel < 0) return 0;
+    if (sel >= count) return count - 1;
+    return sel;
+}
+
+// 胶囊在指定选中项下实际显示 1 或 2 张卡片。
+static inline long long VFGeoDisplayedCount(long long count, long long sel) {
+    if (count <= 0) return 0;
+    long long s = VFGeoClampIndex(count, sel);
+    return (s + 1 < count) ? 2 : 1;
+}
+
+// 横屏包装层 bounds 修正：竖屏宽高先互换；若高度超过物理竖屏宽则收紧。
+static inline void VFGeoNormalizeLandscapeSize(double *w, double *h, double screenW, double screenH, int landscape) {
+    if (!w || !h) return;
+    double W = *w, H = *h;
+    if (landscape && W < H) {
+        double t = W;
+        W = H;
+        H = t;
+    }
+    if (landscape && screenW < screenH && H > screenW) H = screenW;
+    *w = W;
+    *h = H;
+}
+
+// 双列/时间线通用：先按左右留白算卡片间距；不足最小间距时固定间距并重新居中。
+static inline double VFGeoGapForWidth(double width, double cellW, double margin, double minGap, double *marginOut) {
+    double gap = width - 2.0 * margin - 2.0 * cellW;
+    double m = margin;
+    if (gap < minGap) {
+        gap = minGap;
+        m = (width - 2.0 * cellW - gap) * 0.5;
+    }
+    if (marginOut) *marginOut = m;
+    return gap;
+}
+
+static inline double VFGeoGridContentHeight(long long rows, double topInset, double rowPitch,
+                                            double gapY, double bottomInset, double minHeight) {
+    if (rows <= 0) return minHeight;
+    double h = topInset + (double)rows * rowPitch - gapY + bottomInset;
+    return (h < minHeight) ? minHeight : h;
+}
+
+// 胶囊/侧栏不参与当前显示的卡片统一移到屏外固定占位位置。
+static inline double VFGeoPlaceholderX(double cellW) {
+    return -4000.0 - cellW;
+}
+
+#endif
 
 typedef struct {
     CGRect bounds;
@@ -31,7 +91,7 @@ typedef struct {
 static NSUInteger VFRecentAppCount(void) {
     id coord = VFCoordinator();
     if (!coord) return 0;
-    SEL sel = NSSelectorFromString(@"recentAppLayouts");
+    SEL sel = VFRecentAppLayoutsSelector();
     if (![coord respondsToSelector:sel]) return 0;
     NSArray *layouts = ((id (*)(id, SEL))objc_msgSend)(coord, sel);
     return [layouts isKindOfClass:[NSArray class]] ? layouts.count : 0;
@@ -60,7 +120,6 @@ static CGFloat VFCurrentSafeTopInset(void) {
     return gVFSafeTopInset;
 }
 
-// 6.3.12: HUD 与胶囊布局共用同一套顶部安全区解析，避免 host/window 回退不一致导致齿轮与侧栏控件重叠。
 static CGFloat VFResolvedSafeTopInset(UIView *host) {
     CGFloat st = gVFSafeTopInset;
     if (st < 1.0 && host) {
@@ -110,19 +169,28 @@ static NSInteger VFClampedSelected(NSUInteger count) {
 
 static CGRect VFCellFrame(VFLayout L, NSUInteger index, CGFloat scrollY);
 
-// 横/竖屏决策：包装层 bounds 可能仍是竖屏尺寸，不能只按 b 的宽高判断；先看状态栏方向，
-// 再看设备方向，最后才退回视图/screen bounds。
-static BOOL VFDecideLandscapeOrientation(CGRect b, UIView *view) {
+// 横/竖屏状态探测：1=横屏、0=竖屏、-1=无法确定（交给视图/screen bounds 兜底）。
+// 7.0.7 perf P0-1：独立成函数，供几何缓存键与 VFDecideLandscapeOrientation 共用，
+// 保证缓存命中判断与真实布局使用完全相同的方向优先级。
+static int VFProbeOrientationState(void) {
     @try {
         UIInterfaceOrientation so = [[UIApplication sharedApplication] statusBarOrientation];
-        if (UIInterfaceOrientationIsLandscape(so)) return YES;
-        if (UIInterfaceOrientationIsPortrait(so)) return NO;
+        if (UIInterfaceOrientationIsLandscape(so)) return 1;
+        if (UIInterfaceOrientationIsPortrait(so)) return 0;
     } @catch (__unused NSException *e) {}
     @try {
         UIDeviceOrientation dev = [UIDevice currentDevice].orientation;
-        if (UIDeviceOrientationIsLandscape(dev)) return YES;
-        if (UIDeviceOrientationIsPortrait(dev)) return NO;
+        if (UIDeviceOrientationIsLandscape(dev)) return 1;
+        if (UIDeviceOrientationIsPortrait(dev)) return 0;
     } @catch (__unused NSException *e) {}
+    return -1;
+}
+
+// 横/竖屏决策：包装层 bounds 可能仍是竖屏尺寸，不能只按 b 的宽高判断；先看状态栏方向，
+// 再看设备方向，最后才退回视图/screen bounds。
+static BOOL VFDecideLandscapeOrientation(CGRect b, UIView *view) {
+    int probe = VFProbeOrientationState();
+    if (probe >= 0) return probe == 1;
     if (view && view.bounds.size.width > view.bounds.size.height) return YES;
     if (b.size.width > b.size.height) return YES;
     return NO;
@@ -149,7 +217,6 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
             static NSString *lastOrientKey = nil;
             UIInterfaceOrientation so = [[UIApplication sharedApplication] statusBarOrientation];
             UIDeviceOrientation dev = [UIDevice currentDevice].orientation;
-            // 6.4.2: 日志键只跟方向/屏幕有关，不再包含拖动中实时变化的 raw 尺寸，
             // 避免每次布局都构造字符串并刷屏写盘。
             NSString *key = [NSString stringWithFormat:@"%d|%ld|%ld|%.1fx%.1f",
                              (int)landscape, (long)so, (long)dev, screenSize.width, screenSize.height];
@@ -173,7 +240,6 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
     if (landscape) scale = (gVFMode == VF_MODE_CAPSULE) ? 0.360 : (gVFMode == VF_MODE_TIMELINE) ? 0.400 : 0.340;
 
     if (VFCapsuleSideMode()) {
-        // 6.3.12：胶囊选左/右侧图标栏时，复用独立版已验证的竖向双卡 + 侧栏走廊几何；
         // 底部图标栏的原胶囊基线完全不走这里。
         NSInteger sel = VFClampedSelected(count);
         NSUInteger shown = VFDisplayedCountFor(count, sel);
@@ -322,14 +388,12 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
         return L;
     }
 
-    // 5.0 dual-column grid
     L.rows = (count + 1) / 2;
     if (!(scale > 0.15 && scale < 1.0)) scale = landscape ? 0.455 : 0.3813;
     L.cellW = L.fullW * scale;
     L.cellH = L.fullH * (landscape ? 0.265 : scale);
     L.cardW = L.cellW;
     L.cardH = L.cellH;
-    // 6.3.2: 竖屏双排 5.0 恢复旧版 27.5pt 左右留白，卡片向中间收拢到原先观感；
     // 横屏继续保持 6.2.26 已确认基线（10pt）不动。
     L.marginX = landscape ? 10.0 : 27.5;
     double gridMarginOut = L.marginX;
@@ -345,6 +409,8 @@ static VFLayout VFLayoutMake(NSUInteger count, CGRect b, CGFloat nativeHeader, C
 }
 
 static CGRect VFCellFrame(VFLayout L, NSUInteger index, CGFloat scrollY) {
+    // 胶囊两种布局都不能承接双排/时间线遗留的外层滚动偏移，否则切换模式后卡片会被整体顶出屏幕。
+    if (gVFMode == VF_MODE_CAPSULE) scrollY = 0.0;
     if (VFCapsuleSideMode()) {
         NSUInteger count = L.count;
         NSInteger sel = VFClampedSelected(count);
@@ -394,7 +460,6 @@ static CGRect VFCellFrame(VFLayout L, NSUInteger index, CGFloat scrollY) {
     return CGRectMake(x, y, L.cellW, L.cellH);
 }
 
-// 6.4.9: 越界/已删除索引也返回屏外占位，不能把 CGRectZero 交给 SpringBoard，
 // 避免瞬时保留的旧卡片容器被重新放回可见区域并与当前胶囊卡片重叠。
 static CGRect VFCellPlaceholderFrame(VFLayout L) {
     return CGRectMake(VFGeoPlaceholderX(L.cellW), -4000.0, L.cellW, L.cellH);

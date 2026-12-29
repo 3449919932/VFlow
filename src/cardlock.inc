@@ -1,3 +1,6 @@
+// VFlow 7.0 module: cardlock.inc
+// 7.0.1 rewrite: generated from verified platform behavior with unified session layer.
+
 // VFlow 6.4.1: 卡片/滚动锁定与转场同步辅助（从 Tweak.x 拆出，非 Logos hook）
 #pragma mark - Card locks / transition helpers
 
@@ -14,7 +17,6 @@ static BOOL VFIsStatusBarView(UIView *v) {
 }
 
 
-// 4.55: only mark & disable the gestures that actually fight VFlow. SpringBoard's
 // status bar tap-to-top / breadcrumb-back gestures live in the same window hierarchy
 // on some devices; blanket-disabling every outside-card recognizer (4.53) broke them.
 static void VFBlockRecognizer(UIGestureRecognizer *gr) {
@@ -28,14 +30,16 @@ static void VFBlockRecognizer(UIGestureRecognizer *gr) {
     // currently disabled (a disabled recognizer used to skip the marker, so
     // SpringBoard's later re-enable via _updateKillScrollViewEnabled brought the
     // native swipe-up-to-kill pan straight back).
-    objc_setAssociatedObject(gr, "VFlowBlocked", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!objc_getAssociatedObject(gr, "VFlowBlocked")) {
+        objc_setAssociatedObject(gr, "VFlowBlocked", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (gr.enabled) gr.enabled = NO;
 }
 
 // vgrid16: YES while the native vertical grid owns gestures (card vertical drag /
 // swipe-to-kill must stay dead; VFlow's horizontal host pan handles delete).
 static BOOL VFBlockNativeKillActive(void) {
-    return gEnabled && !gVFExiting;
+    return gEnabled;
 }
 
 // vgrid16: force the item container's internal kill scroll view (the scroll view that
@@ -61,14 +65,13 @@ static void VFNeutralizeKillScrollView(id container) {
 }
 
 
-// 4.53: lock a single card container immediately when it enters the window / is reused
 // while scrolling. Cards recycled during a fast scroll used to miss the idle full-tree
 // pass, keeping SpringBoard's native swipe-up-to-kill gesture alive.
 // vgrid11: one host-level horizontal pan instead of per-card pans. Per-card pans
 // changed SpringBoard's scroll/lift arbitration (grid scroll froze, single cards
 // lifted vertically). A host pan leaves the card hierarchy exactly like vgrid4.
 static void VFEnsureHostCardPan(UIView *host) {
-    if (!host || !gEnabled || gVFExiting) return;
+    if (!host || !gEnabled) return;
     if (objc_getAssociatedObject(host, "VFlowHostPanInstalled")) return;
     objc_setAssociatedObject(host, "VFlowHostPanInstalled", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[VFTapProxy shared] action:@selector(handleCardPan:)];
@@ -95,7 +98,6 @@ static void VFEnsureHostCardPan(UIView *host) {
     }
     }
 
-// 6.3.5: SpringBoard can recreate/re-enable its container tap recognizer after the
 // first lock pass. Re-block the container's direct recognizers cheaply on every layout.
 static void VFBlockCardDirectRecognizers(UIView *card) {
     if (!card) return;
@@ -106,7 +108,7 @@ static void VFBlockCardDirectRecognizers(UIView *card) {
 }
 
 static void VFLockSingleCard(UIView *card) {
-    if (!card || !gEnabled || gVFExiting) return;
+    if (!card || !gEnabled) return;
     // 横屏旋转包装层里 host 级 pan 可能接不到卡片触摸；在卡片容器上再挂一个非 host pan，
     // 保证直接落在卡片上的滑动不会因为 host 坐标/层级错位而完全无反应。
     if (!objc_getAssociatedObject(card, "VFlowCardPan")) {
@@ -161,7 +163,7 @@ static void VFLockSingleCard(UIView *card) {
 
 // vgrid5: lock every currently-present card container in the native vertical grid.
 static void VFLockVerticalNativeCards(UIView *root) {
-    if (!root || !gEnabled || gVFExiting) return;
+    if (!root || !gEnabled) return;
     NSMutableArray *q = [NSMutableArray arrayWithObject:root];
     int visited = 0;
     while (q.count > 0 && visited < 1400) {

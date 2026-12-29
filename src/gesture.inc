@@ -1,3 +1,6 @@
+// VFlow 7.0 module: gesture.inc
+// 7.0.1 rewrite: generated from verified platform behavior with unified session layer.
+
 // VFlow 5.0 module: VFGestures.inc
 // 职责：手势层：VFTapProxy —— 单击打开、横向拖拽删除、识别器仲裁
 // 注意：本文件由 Tweak.x 按依赖顺序包含，只通过共享契约与其它层交互。
@@ -22,7 +25,6 @@
     return inst;
 }
 
-// 6.2.29: overlay lives in window coordinates; in landscape the window translation
 // vector can be rotated 90 degrees relative to host/screen axes. Fly the exit overlay
 // along the real window-space vector (captured from the same pan gesture).
 static CGPoint VFExitCenterAlongVector(CGPoint home, CGSize overlaySize, CGPoint winVec, UIWindow *win, CGPoint fallbackDir) {
@@ -37,7 +39,6 @@ static CGPoint VFExitCenterAlongVector(CGPoint home, CGSize overlaySize, CGPoint
     return CGPointMake(home.x + ux * dist, home.y + uy * dist);
 }
 
-// 6.3.45: 统一时间线与胶囊的删卡飞出动画。style: 0=grid/timeline, 1=capsule, 2=capsule fast-exit。
 static void VFAnimateOverlayFlyOut(UIView *ov, UIWindow *win, CGPoint endWinVec, CGPoint endWinVel,
                                   CGPoint fallbackDir, int style, BOOL fast) {
     if (!ov || !win) return;
@@ -101,7 +102,6 @@ static void VFFlyOutCapsuleFastExit(UIView *ov, UIWindow *win, CGPoint endWinVec
                            CGPointMake(0.0, finalDY <= 0.0 ? -1.0 : 1.0), 2, YES);
 }
 
-// 6.3.45: 统一取消拖动时的回弹动画；胶囊=0.30s/0.84，时间线=0.26s/0.88。
 static void VFAnimateOverlayReturn(UIView *ov, UIView *card, CGFloat cardAlpha,
                                    UIView *hdr, CGFloat hdrAlpha, CGFloat iv, BOOL capsule) {
     if (!ov) {
@@ -118,8 +118,11 @@ static void VFAnimateOverlayReturn(UIView *ov, UIView *card, CGFloat cardAlpha,
     __weak UIView *wov = ov;
     __weak UIView *wcard = card;
     __weak UIView *whdr = hdr;
-    [UIView animateWithDuration:(capsule ? 0.30 : 0.26) delay:0.0
-         usingSpringWithDamping:(capsule ? 0.84 : 0.88) initialSpringVelocity:iv
+    CGFloat returnDur = capsule ? 0.22 : 0.20;
+    CGFloat returnDamp = capsule ? 0.93 : 0.95;
+    CGFloat returnIV = MIN(1.2, MAX(0.0, iv));
+    [UIView animateWithDuration:returnDur delay:0.0
+         usingSpringWithDamping:returnDamp initialSpringVelocity:returnIV
                         options:(UIViewAnimationOptionCurveEaseOut |
                                  UIViewAnimationOptionBeginFromCurrentState |
                                  UIViewAnimationOptionAllowUserInteraction)
@@ -127,7 +130,9 @@ static void VFAnimateOverlayReturn(UIView *ov, UIView *card, CGFloat cardAlpha,
         wov.center = home;
         wov.transform = CGAffineTransformIdentity;
         wov.alpha = 1.0;
-        wov.layer.shadowOpacity = 0.32f;
+        wov.layer.shadowOpacity = 0.0f;
+        wov.layer.shadowOffset = CGSizeMake(0.0, 3.0);
+        wov.layer.shadowRadius = 7.0;
     } completion:^(BOOL finished) {
         // 只有仍持有该 overlay 的回弹可以收尾：新手势可能已接管。
         if (gVFPanReturnOverlay != wov) return;
@@ -149,11 +154,9 @@ static void VFAnimateOverlayReturn(UIView *ov, UIView *card, CGFloat cardAlpha,
 }
 
 static void VFHapticCommit(void) {
-    // 6.3.37: 删卡提交改用与胶囊图标栏滑动相同的清脆“哒”声 + 短促轻触感，不再触发强系统震动。
     VFHapticTick();
 }
 
-// 6.2: a fling/deceleration in grid/timeline mode is a scroll stop, not a card open.
 static BOOL VFSwitcherScrollBusy(UIView *host) {
     if (!host) return NO;
     for (UIScrollView *sv in VFFindOuterScrolls(host)) {
@@ -165,36 +168,39 @@ static BOOL VFSwitcherScrollBusy(UIView *host) {
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     if (!objc_getAssociatedObject(gestureRecognizer, "VFlowOwned")) return YES;
     if (![gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
-    if (!gEnabled || gClearing || gVFExiting) return NO;
+    if (!gEnabled || gClearing) return NO;
     {
         UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gestureRecognizer;
         UIView *pv = pan.view;
         if (!pv) return NO;
         UIView *diagHost = gVFHostView ?: pv;
-        // 6.2.29: always classify the swipe in the switcher HOST coordinate space.
         // In landscape the host sits inside _SBOrientationTransformedContentView, so
         // window-space translation is rotated 90 degrees relative to the touch/hit space.
         CGPoint t = [pan translationInView:diagHost];
         CGPoint vel = [pan velocityInView:diagHost];
         CGPoint diagP = [pan locationInView:diagHost];
+        BOOL hostPan = (objc_getAssociatedObject(gestureRecognizer, "VFlowHostPan") != nil);
+        if (gVFMode == VF_MODE_CAPSULE && hostPan) {
+            UIView *host = diagHost;
+            CGPoint p = diagP;
+            if (VFPointInHUD(host, p)) { VFDiagLogf(@"PAN-REJECT reason=HUD"); return NO; }
+            if (VFCapsulePointInBar(host, p)) { VFDiagLogf(@"PAN-REJECT reason=capsule-bar"); return NO; }
+            if (VFPointInModuleExclusion(p)) { VFDiagLogf(@"PAN-REJECT reason=module-exclusion"); return NO; }
+            UIView *diagHit = VFPanCardAtPoint(diagHost, diagP);
+            VFDiagLogf(@"PAN-SHOULD-BEGIN mode=%ld host=%@ bounds=(%.1f,%.1f) loc=(%.1f,%.1f) translation=(%.1f,%.1f) velocity=(%.1f,%.1f) hit=%@",
+                      (long)gVFMode, NSStringFromClass([diagHost class]), diagHost.bounds.size.width, diagHost.bounds.size.height,
+                      diagP.x, diagP.y, t.x, t.y, vel.x, vel.y, diagHit ? NSStringFromClass([diagHit class]) : @"(none)");
+            BOOL upward = (t.y <= -4.0 && fabs(t.y) > fabs(t.x) * 0.85) ||
+                          (vel.y <= -120.0 && fabs(vel.y) > fabs(vel.x) * 1.10);
+            if (upward && diagHit) { VFDiagLogf(@"PAN-ACCEPT capsule"); return YES; }
+            VFDiagLogf(@"PAN-REJECT reason=upward-or-hit upward=%d hit=%d", (int)upward, (int)(diagHit != nil));
+            return NO;
+        }
         UIView *diagHit = VFPanCardAtPoint(diagHost, diagP);
         VFDiagLogf(@"PAN-SHOULD-BEGIN mode=%ld host=%@ bounds=(%.1f,%.1f) loc=(%.1f,%.1f) translation=(%.1f,%.1f) velocity=(%.1f,%.1f) hit=%@",
                   (long)gVFMode, NSStringFromClass([diagHost class]), diagHost.bounds.size.width, diagHost.bounds.size.height,
                   diagP.x, diagP.y, t.x, t.y, vel.x, vel.y, diagHit ? NSStringFromClass([diagHit class]) : @"(none)");
         if (gVFMode == VF_MODE_CAPSULE) {
-            if (objc_getAssociatedObject(gestureRecognizer, "VFlowHostPan")) {
-                UIView *host = diagHost;
-                CGPoint p = diagP;
-                if (VFPointInHUD(host, p)) { VFDiagLogf(@"PAN-REJECT reason=HUD"); return NO; }
-                if (VFCapsulePointInBar(host, p)) { VFDiagLogf(@"PAN-REJECT reason=capsule-bar"); return NO; }
-                if (VFPointInModuleExclusion(p)) { VFDiagLogf(@"PAN-REJECT reason=module-exclusion"); return NO; }
-                // 6.2.1: light upward lift only; horizontal drift does not start a drag.
-                BOOL upward = (t.y <= -4.0 && fabs(t.y) > fabs(t.x) * 0.85) ||
-                              (vel.y <= -120.0 && fabs(vel.y) > fabs(vel.x) * 1.10);
-                if (upward && diagHit) { VFDiagLogf(@"PAN-ACCEPT capsule"); return YES; }
-                VFDiagLogf(@"PAN-REJECT reason=upward-or-hit upward=%d hit=%d", (int)upward, (int)(diagHit != nil));
-                return NO;
-            }
             return YES;
         }
         // Grid / timeline: swipe-to-delete on cards only; vertical scrolling stays
@@ -228,7 +234,7 @@ static void VFDismissSwitcherFromBlank(UIView *host, CGPoint p, NSString *tag) {
 }
 
 - (void)handleBlankTap:(UITapGestureRecognizer *)tap {
-    if (!gEnabled || gClearing || gVFExiting) return;
+    if (!gEnabled || gClearing) return;
     if (gVFPanActive || gVFPanMode == 1) return;
     double now = CFAbsoluteTimeGetCurrent();
     if ((now - gVFLastPanEnd) < 0.20) return;
@@ -246,7 +252,6 @@ static void VFDismissSwitcherFromBlank(UIView *host, CGPoint p, NSString *tag) {
         CGRect mr = [gVFCapsuleMemoryLabel convertRect:gVFCapsuleMemoryLabel.bounds toView:host];
         if (CGRectContainsPoint(CGRectInset(mr, -4.0, -4.0), p)) return;
     }
-    // 6.3.8: 点击判定完全以屏幕上真实可见的卡片视图为准：
     //   1) 头部图标本体单独可点（不与卡片矩形融为一体）；
     //   2) 头部其余区域一律按背景空白；
     //   3) 卡片本体只认真实卡片容器矩形，卡片之外所有点击都是背景空白。
@@ -302,7 +307,7 @@ static void VFDismissSwitcherFromBlank(UIView *host, CGPoint p, NSString *tag) {
 
 - (void)handleCardTap:(UITapGestureRecognizer *)tap {
     UIView *v = tap.view;
-    if (!v || !gEnabled || gClearing || gVFExiting) return;
+    if (!v || !gEnabled || gClearing) return;
     double nowTap = CFAbsoluteTimeGetCurrent();
     if ((nowTap - gVFBlankExitStamp) < 0.35) {
         VFDiagLogf(@"TAP-CARD skip=host-handled");
@@ -345,7 +350,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UIGestureRecognizerState st = pan.state;
     BOOL hostPan = (objc_getAssociatedObject(pan, "VFlowHostPan") != nil);
     UIView *v = hostPan ? gVFPanTargetCard : gestureView;
-    // 6.3.3: host pan and card pan can both recognize the same landscape swipe.
     // Only the recognizer that won Began owns this gesture; stray Changed/Ended
     // callbacks from the other recognizer must not commit or delete another card.
     if (st == UIGestureRecognizerStateBegan) {
@@ -365,11 +369,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             v = gestureView;
         }
         gVFPanTargetCard = v;
-        // 6.2.28: same gate as capsule - a visible card and an on-screen window are
         // enough. The old VFAuthSwitcherVisible() check differed from capsule and
         // silently swallowed grid/timeline pan events (PAN-START with no ACTIVATE/END).
-        if (!v || !v.window || gVFExiting) {
-            VFDiagLogf(@"PAN-MISS mode=%ld hostPan=%d card=%@ win=%d exiting=%d", (long)gVFMode, (int)hostPan, NSStringFromClass([v class]), (int)(v.window != nil), (int)gVFExiting);
+        if (!v || !v.window) {
+            VFDiagLogf(@"PAN-MISS mode=%ld hostPan=%d card=%@ win=%d", (long)gVFMode, (int)hostPan, NSStringFromClass([v class]), (int)(v.window != nil));
             gVFPanTargetCard = nil; VFCancelPanOverlay(); return;
         }
         VFLockSingleCard(v);
@@ -393,13 +396,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             [gVFPanScrollWasEnabled addObject:@(sv.scrollEnabled)];
             [gVFPanScrollStarts addObject:[NSValue valueWithCGPoint:sv.contentOffset]];
         }
-        // 6.2: do NOT freeze outer scroll here. Only freeze after a clear horizontal
         // intent is confirmed; otherwise vertical scrolling gets stuck / stutters.
         return;
     }
 
     if (!v) { gVFPanTargetCard = nil; VFCancelPanOverlay(); return; }
-    if (gVFExiting) { gVFPanTargetCard = nil; VFCancelPanOverlay(); return; }
     UIWindow *win = v.window;
     UIView *coordHost = hostPan ? (gVFHostView ?: gestureView) : VFHostForGestureView(gestureView);
     CGPoint ht = [pan translationInView:coordHost];
@@ -412,7 +413,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (st == UIGestureRecognizerStateChanged) {
         if (gVFPanMode == 0) {
             CGFloat ax = fabs(dx), ay = fabs(dy);
-            // 6.2.28: activation threshold only controls when the lift overlay appears.
             // A fast flick may jump from Began straight to Ended; that is committed at
             // Ended from the total translation/velocity (see below).
             if (ax >= 14.0 && ay < ax * 1.05) {
@@ -463,20 +463,20 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         }
         if (gVFPanOverlay) {
             CGPoint c = gVFPanHomeCenter;
-            // 6.2.29: move the overlay in its own window space while progress/commit
             // stay in host space. Subtract activation vector so the card does not jump.
             CGFloat effWX = wdx - gVFPanStartDX;
             CGFloat effWY = wdy - gVFPanStartDY;
             gVFPanOverlay.center = CGPointMake(c.x + effWX, c.y + effWY);
             CGFloat prog = MIN(1.0, fabs(dx) / 160.0);
             CGFloat sc = 1.0 - 0.035 * prog;
-            // 6.3.21: 拖动中随横向位移轻微倾斜，让卡片有被手指带起的手感；不改命中/判定。
             CGFloat rotDrag = (effWX / MAX(1.0, gVFPanOverlay.bounds.size.width)) * 0.040;
             if (rotDrag > 0.050) rotDrag = 0.050;
             if (rotDrag < -0.050) rotDrag = -0.050;
             gVFPanOverlay.transform = CGAffineTransformConcat(CGAffineTransformMakeRotation(rotDrag),
                                                               CGAffineTransformMakeScale(sc, sc));
-            gVFPanOverlay.layer.shadowOpacity = 0.32f * (0.55f + 0.45f * (float)prog);
+            gVFPanOverlay.layer.shadowOpacity = 0.28f * (float)prog;
+            gVFPanOverlay.layer.shadowOffset = CGSizeMake(0.0, 3.0 + 5.0 * prog);
+            gVFPanOverlay.layer.shadowRadius = 7.0 + 5.0 * prog;
         }
         {
             CGFloat scrimProg = MIN(1.0, fabs(dx) / 120.0);
@@ -498,29 +498,20 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         BOOL commit = NO;
         BOOL fastFlick = NO;
         CGFloat adx = fabs(finalDX);
-        BOOL horizontalOverall = (adx > 0.0 && fabs(dy) < adx * 1.15);
+        // 误删防护：方向必须足够横向，位移门槛提高，快甩必须同时有明确位移和高速速度。
+        BOOL horizontalOverall = (adx > 0.0 && fabs(dy) <= adx * 0.75);
         CGFloat cardW = v ? v.bounds.size.width : 160.0;
-        // 6.3.22: 防止“轻轻滑一下也删”。先要求明确的最小位移，
-        // 快甩规则再用 80ms 速度投影判断落点；距离门槛提高到约 1/3 卡宽。
-        CGFloat distThr = MIN(96.0, MAX(48.0, cardW * 0.34));
-        CGFloat minTravel = MIN(44.0, MAX(28.0, cardW * 0.20));
+        CGFloat distThr = MIN(110.0, MAX(64.0, cardW * 0.40));
+        CGFloat minTravel = MIN(46.0, MAX(30.0, cardW * 0.22));
         CGFloat vdir = (finalDX < 0.0) ? -endVel.x : endVel.x;
-        CGFloat projDX = finalDX + endVel.x * 0.08;
+        CGFloat projDX = finalDX + endVel.x * 0.06;
         BOOL sameDir = (projDX < 0.0) == (finalDX < 0.0);
         BOOL projectedOut = (sameDir && fabs(projDX) >= distThr);
         if (st == UIGestureRecognizerStateEnded && target >= 0 && horizontalOverall) {
-            BOOL flick = (adx >= minTravel && vdir >= 600.0 &&
-                          fabs(endVel.x) > fabs(endVel.y) * 0.90 && projectedOut);
-            if (mode == 1) {
-                commit = (adx >= distThr) || flick;
-            } else {
-                // Began -> Ended without a Changed activation: 同样必须满足最小位移，
-                // 避免快速轻点/抬手抖动被当成删除。
-                commit = (adx >= distThr) ||
-                         (adx >= minTravel && vdir >= 620.0 &&
-                          fabs(endVel.x) > fabs(endVel.y) * 0.95 && projectedOut);
-                fastFlick = commit;
-            }
+            BOOL flick = (adx >= minTravel && adx >= distThr * 0.70 && vdir >= 900.0 &&
+                          fabs(endVel.x) > fabs(endVel.y) * 1.15 && projectedOut);
+            commit = (adx >= distThr) || flick;
+            if (mode != 1) fastFlick = commit;
         }
         VFDiagLogf(@"PAN-END mode=%ld target=%ld dx=%.1f dy=%.1f vx=%.1f vy=%.1f w=(%.1f,%.1f) thr=%.1f min=%.1f commit=%d fast=%d", (long)gVFMode, (long)target, finalDX, dy, endVel.x, endVel.y, endWinVec.x, endWinVec.y, distThr, minTravel, (int)commit, (int)fastFlick);
 
@@ -546,7 +537,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (commit) {
             VFHapticCommit();
             VFDragScrimFadeOut();
-            // 6.3.23: 极快轻甩可能没有经过 Changed 激活，此时补抓 overlay，
             // 让快甩也走同一套飞出动画；删除顺序和失败恢复保持原样。
             UIView *fastOv = nil;
             UIView *fastHdr = nil;
@@ -614,7 +604,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     BOOL hostPan = (objc_getAssociatedObject(pan, "VFlowHostPan") != nil);
     UIView *host = gVFHostView ?: gestureView;
     UIView *v = hostPan ? gVFPanTargetCard : gestureView;
-    // 6.3.3: same ownership guard as grid/timeline; prevents a second recognizer's
     // Ended callback from deleting the next capsule card after the owner finished.
     if (st == UIGestureRecognizerStateBegan) {
         if (gVFPanActive && gVFPanOwner && gVFPanOwner != pan) return;
@@ -711,7 +700,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (gVFPanCard) { gVFPanCard.alpha = 0.0; gVFPanCard.layer.opacity = 0.0f; }
         if (gVFPanHeader) { gVFPanHeader.alpha = 0.0; gVFPanHeader.layer.opacity = 0.0f; }
         if (gVFPanOverlay) {
-            // 6.2.29: one overlay; move it along the window-space drag vector so a
             // landscape upward swipe lifts upward on screen rather than sideways.
             CGFloat effWX = wdx - gVFPanStartDX;
             CGFloat effWY = wdy - gVFPanStartDY;
@@ -719,13 +707,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             gVFPanOverlay.center = CGPointMake(home.x + effWX, home.y + effWY);
             CGFloat prog = MIN(1.0, fabs(dy) / 110.0);
             CGFloat sc = 1.0 + 0.022 * prog;
-            // 6.3.21: 上滑时随横向偏移加入极轻微倾斜，保持上滑方向不偏。
             CGFloat rotDrag = (effWX / MAX(1.0, gVFPanOverlay.bounds.size.width)) * 0.016;
             if (rotDrag > 0.022) rotDrag = 0.022;
             if (rotDrag < -0.022) rotDrag = -0.022;
             gVFPanOverlay.transform = CGAffineTransformConcat(CGAffineTransformMakeRotation(rotDrag),
                                                               CGAffineTransformMakeScale(sc, sc));
-            gVFPanOverlay.layer.shadowOpacity = 0.32f * (0.60f + 0.40f * (float)prog);
+            gVFPanOverlay.layer.shadowOpacity = 0.28f * (float)prog;
+            gVFPanOverlay.layer.shadowOffset = CGSizeMake(0.0, 3.0 + 5.0 * prog);
+            gVFPanOverlay.layer.shadowRadius = 7.0 + 5.0 * prog;
         }
         {
             CGFloat scrimProg = MIN(1.0, fabs(dy) / 150.0);
@@ -745,7 +734,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         CGPoint endWinVec = (win && win != coordHost) ? [pan translationInView:win] : CGPointMake(dx, dy);
         CGPoint endWinVel = (win && win != coordHost) ? [pan velocityInView:win] : vel;
 
-        // 6.2.28: commit decision is made on the Ended sample itself using total
         // translation + release velocity (same shape as Ultra Switcher handleSwipe:
         // travel past 0.26 * card length OR a decisive upward fling). The old code
         // required a Changed event to reach -12pt, then used effFinal (translation
@@ -753,17 +741,17 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         // Changed were dropped completely in mode 0.
         CGRect vr = (v && win) ? [v convertRect:v.bounds toView:win] : CGRectZero;
         CGFloat cardH = (vr.size.width > 4.0 && vr.size.height > 4.0) ? MIN(vr.size.width, vr.size.height) : 127.5;
-        // 6.3.22: 上滑删卡同样先要求明确位移；短距离轻滑/抬手抖动不再按快甩删除。
-        CGFloat distThr = MIN(96.0, MAX(48.0, cardH * 0.34));
-        CGFloat minTravel = MIN(44.0, MAX(28.0, cardH * 0.20));
-        BOOL verticalTravel = (finalDY < 0.0 && fabs(finalDY) >= fabs(finalDX) * 0.60);
+        CGFloat distThr = MIN(110.0, MAX(64.0, cardH * 0.40));
+        CGFloat minTravel = MIN(46.0, MAX(30.0, cardH * 0.22));
+        // 误删防护：必须是明确向上滑，位移/速度门槛提高。
+        BOOL verticalTravel = (finalDY < 0.0 && fabs(finalDY) >= fabs(finalDX) * 1.10);
         BOOL capCommit = NO;
-        CGFloat projDY = finalDY + vel.y * 0.08;
+        CGFloat projDY = finalDY + vel.y * 0.06;
         BOOL projectedOut = (verticalTravel && projDY <= -distThr);
         if (st == UIGestureRecognizerStateEnded && target >= 0) {
-            capCommit = (verticalTravel && finalDY <= -distThr) ||
-                        (verticalTravel && finalDY <= -minTravel && vel.y <= -600.0 &&
-                         fabs(vel.y) > fabs(vel.x) * 0.75 && projectedOut);
+            BOOL flick = (verticalTravel && finalDY <= -minTravel && finalDY <= -(distThr * 0.70) &&
+                          vel.y <= -900.0 && fabs(vel.y) > fabs(vel.x) * 1.20 && projectedOut);
+            capCommit = (verticalTravel && finalDY <= -distThr) || flick;
         }
 
         gVFPanTargetCard = nil;
@@ -778,7 +766,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                 id killItem = gVFPanLayoutItem ?: VFCardDisplayItemAtIndex(target);
                 VFCancelPanOverlay();
                 gVFPanLayoutItem = nil;
-                // 6.3.23: 极快上滑跳过 Changed 时补抓 overlay，避免“突然消失”。
                 UIView *fastOv = nil;
                 UIView *fastHdr = nil;
                 UIWindow *fastWin = (v && v.window) ? v.window : (host.window ?: win);
@@ -825,7 +812,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             UIView *hdr = gVFPanHeader;
             CGFloat cardAlpha = gVFPanCardAlpha;
             CGFloat hdrAlpha = gVFPanHeaderAlpha;
-            CGPoint home = gVFPanHomeCenter;
             id killItem = gVFPanLayoutItem;
             gVFPanOverlay = nil; gVFPanCard = nil; gVFPanHeader = nil;
             gVFPanHeaderAlpha = 1.0;
